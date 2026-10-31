@@ -1,4 +1,4 @@
-import { fromGarth, type Task } from "@hq/protocol";
+import { fromGarth, parentIdsOf, type Task } from "@hq/protocol";
 
 /**
  * A cloud of related tasks: one topic, and where each of its tasks sits. Points are in the unit disk,
@@ -13,7 +13,7 @@ let cached: { sig: string; clouds: Array<Omit<Cloud, "tasks"> & { ids: string[] 
 
 /** Group tasks into clouds by topic. Only membership and lineage shape a cloud, so it's reused while tasks merely change status. */
 export function buildClouds(tasks: Task[]): Cloud[] {
-  const sig = tasks.map((t) => `${t.id}|${t.topic}|${t.parentId ?? ""}`).join(";");
+  const sig = tasks.map((t) => `${t.id}|${t.topic}|${parentIdsOf(t).join(",")}|${t.fromOperator ?? ""}`).join(";");
   if (cached?.sig !== sig) cached = { sig, clouds: structure(tasks) };
   const byId = new Map(tasks.map((t) => [t.id, t]));
   return cached.clouds.map(({ ids, ...c }) => ({ ...c, tasks: ids.map((id) => byId.get(id)!) }));
@@ -30,17 +30,17 @@ function structure(tasks: Task[]) {
     groups.set(cloudId(name), g);
   }
   return [...groups].map(([id, g]) => {
-    // lineage inside the cloud: a task's depth is how many of its ancestors share the cloud
+    // lineage inside the cloud: a task sits one step beyond the deepest of its parents that share the cloud
+    // (parents are always older, so they're placed first)
     const mine = new Set(g.tasks.map((t) => t.id));
+    const inside = (t: Task) => parentIdsOf(t).filter((id) => mine.has(id));
     const depth = new Map<string, number>();
-    for (const t of g.tasks) {
-      const p = t.parentId && mine.has(t.parentId) ? byId.get(t.parentId) : undefined;
-      depth.set(t.id, p ? (depth.get(p.id) ?? 0) + 1 : 0);
-    }
-    const links = g.tasks.filter((t) => t.parentId && mine.has(t.parentId)).map((t) => [t.parentId!, t.id] as const);
-    // follow-ups the operator asked for hang off G.A.R.T.H. and their parent both: off to one side, so
+    for (const t of g.tasks) depth.set(t.id, Math.max(-1, ...inside(t).map((id) => depth.get(id) ?? 0)) + 1);
+    const links = g.tasks.flatMap((t) => inside(t).map((id) => [id, t.id] as const));
+    // follow-ups the operator asked for hang off G.A.R.T.H. and their parents both: off to one side, so
     // G.A.R.T.H.'s line to them doesn't run over the tasks before them
-    const aside = new Set(g.tasks.filter((t) => t.parentId && byId.has(t.parentId) && fromGarth(t, byId.get(t.parentId))).map((t) => t.id));
+    const parentsOf = (t: Task) => parentIdsOf(t).flatMap((id) => byId.get(id) ?? []);
+    const aside = new Set(g.tasks.filter((t) => parentsOf(t).length && fromGarth(t, parentsOf(t))).map((t) => t.id));
     return { id, name: g.name, ids: g.tasks.map((t) => t.id), points: place(g.tasks.map((t) => t.id), links, depth, aside) };
   });
 }

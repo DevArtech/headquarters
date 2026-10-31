@@ -14,8 +14,8 @@ export interface NewTask {
   cwd?: string;
   createdBy: "user" | "garth";
   channelId?: string;
-  topic?: string; // cloud of related work; the parent's, or inferred from earlier tasks, when not given
-  parentId?: string; // the task it came from or builds on; a retry or follow-up is looked for when not given
+  topic?: string; // cloud of related work; the first parent's, or inferred from earlier tasks, when not given
+  parentIds?: string[]; // earlier tasks it came from or builds on; a retry or follow-up is looked for when none are given
   fromOperator?: boolean; // the operator asked for it (false: a task's result led G.A.R.T.H. to it)
 }
 
@@ -32,7 +32,7 @@ function retryOf(t: Pick<Task, "title" | "instruction" | "channelId">, at: numbe
     .filter((e) =>
       (e.status === "failed" || e.status === "cancelled") && e.channelId === t.channelId &&
       e.createdAt < at && at - e.updatedAt < RETRY_WINDOW && e.updatedAt <= at &&
-      !earlier.some((x) => x.parentId === e.id) &&
+      !earlier.some((x) => x.parentIds?.includes(e.id)) &&
       (e.title.trim().toLowerCase() === t.title.trim().toLowerCase() || termSimilarity(terms, taskTerms(e)) >= 0.5))
     .sort((a, b) => b.createdAt - a.createdAt)[0];
 }
@@ -69,16 +69,21 @@ export class Tasks {
     let filed = false;
     all.forEach((t, i) => {
       const earlier = all.slice(0, i);
+      const legacy = t as Task & { parentId?: string }; // one parent per task, before parentIds
+      if (legacy.parentId) (t.parentIds ??= [legacy.parentId]), delete legacy.parentId, (filed = true);
       if (!t.topic) (t.topic = inferTopic(t, earlier)), (filed = true);
-      const parent = t.parentId ? undefined : retryOf(t, t.createdAt, earlier) ?? (t.fromOperator !== false ? followUpOf(t, t.createdAt, earlier) : undefined);
-      if (parent) (t.parentId = parent.id), (filed = true);
+      // no parentIds at all: filed before lineage existed (an empty list means none, on purpose)
+      if (!t.parentIds) {
+        const parent = retryOf(t, t.createdAt, earlier) ?? (t.fromOperator !== false ? followUpOf(t, t.createdAt, earlier) : undefined);
+        (t.parentIds = parent ? [parent.id] : []), (filed = true);
+      }
     });
     if (filed) world.changed();
   }
 
   /**
    * The topic to file a new task under: an existing topic matching the name given (any case), else the
-   * name, else its parent's, else inferred.
+   * name, else its first parent's, else inferred.
    */
   private topicFor(input: NewTask, parent?: Task): string {
     const earlier = [...this.world.tasks.values()];
@@ -90,10 +95,9 @@ export class Tasks {
   create(input: NewTask): Task {
     const now = Date.now();
     const earlier = [...this.world.tasks.values()];
-    const parent =
-      (input.parentId && this.world.tasks.get(input.parentId)) ||
-      retryOf(input, now, earlier) ||
-      (input.fromOperator !== false ? followUpOf(input, now, earlier) : undefined);
+    const named = [...new Set(input.parentIds ?? [])].flatMap((id) => this.world.tasks.get(id) ?? []);
+    const found = named.length ? undefined : retryOf(input, now, earlier) ?? (input.fromOperator !== false ? followUpOf(input, now, earlier) : undefined);
+    const parents = found ? [found] : named;
     const task: Task = {
       id: newId("t_"),
       title: input.title,
@@ -105,14 +109,29 @@ export class Tasks {
       status: "queued",
       createdBy: input.createdBy,
       channelId: input.channelId,
-      topic: this.topicFor(input, parent),
-      parentId: parent?.id,
+      topic: this.topicFor(input, parents[0]),
+      parentIds: parents.map((p) => p.id),
       ...(input.fromOperator !== undefined ? { fromOperator: input.fromOperator } : {}),
       createdAt: now,
       updatedAt: now,
       events: [],
     };
     this.world.tasks.set(task.id, task);
+    this.world.changed();
+    return task;
+  }
+
+  /**
+   * Connect a task to more parents, or disconnect it from some. A parent must be older than the task,
+   * so links always run forward in time and can never loop.
+   */
+  link(taskId: string, add: string[] = [], remove: string[] = []): Task {
+    const task = this.must(taskId);
+    for (const id of add) {
+      const p = this.must(id);
+      if (p.createdAt >= task.createdAt) throw new Error(`${id} is not older than ${taskId}, so it can't be its parent`);
+    }
+    task.parentIds = [...new Set([...(task.parentIds ?? []), ...add])].filter((id) => !remove.includes(id));
     this.world.changed();
     return task;
   }

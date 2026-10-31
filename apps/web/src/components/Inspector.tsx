@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fromGarth, lineageKind, type Harness, type Outpost, type Task } from "@hq/protocol";
+import { fromGarth, lineageKind, parentIdsOf, type Harness, type Outpost, type Task } from "@hq/protocol";
 import { post, useStore } from "../store";
 
 export function Inspector() {
@@ -28,9 +28,9 @@ const Row = ({ k, v }: { k: string; v: string }) => <div className="row"><span>{
 function TaskView({ t, all }: { t: Task; all: Task[] }) {
   const [reply, setReply] = useState("");
   const select = useStore((s) => s.select);
-  // its lineage: the task it exists because of (none: G.A.R.T.H. started it), and the tasks it led to
-  const parent = t.parentId ? all.find((x) => x.id === t.parentId) : undefined;
-  const children = all.filter((x) => x.parentId === t.id);
+  // its lineage: the tasks it came from (none: G.A.R.T.H. started it), and the tasks it led to
+  const parents = parentIdsOf(t).flatMap((id) => all.find((x) => x.id === id) ?? []);
+  const children = all.filter((x) => parentIdsOf(x).includes(t.id));
   const active = t.status === "running" || t.status === "needs_input" || t.status === "queued";
   return (
     <div className="inspector">
@@ -41,12 +41,12 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
       <Row k="cwd" v={t.cwd ?? "~"} />
       <Row k="id" v={t.id} />
       <div className="files">
-        {fromGarth(t, parent) && <div>↖ from: G.A.R.T.H.{parent ? ", at your request" : ""}</div>}
-        {parent && (
-          <div className="d" onClick={() => select({ kind: "task", id: parent.id })}>
-            ↖ {lineageKind(parent) === "retry" ? "retry of" : "builds on"}: {parent.title} ({parent.status})
+        {fromGarth(t, parents) && <div>↖ from: G.A.R.T.H.{parents.length ? ", at your request" : ""}</div>}
+        {parents.map((p) => (
+          <div key={p.id} className="d" onClick={() => select({ kind: "task", id: p.id })}>
+            ↖ {lineageKind(p) === "retry" ? "retry of" : "builds on"}: {p.title} ({p.status})
           </div>
-        )}
+        ))}
         {children.map((x) => <div key={x.id} className="d" onClick={() => select({ kind: "task", id: x.id })}>↘ led to: {x.title} ({x.status})</div>)}
       </div>
       <pre>{t.instruction}</pre>

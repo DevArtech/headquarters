@@ -72,8 +72,8 @@ export const Task = z.object({
   agentId: z.string().optional(),
   channelId: z.string().optional(), // G.A.R.T.H. channel that dispatched it; results are reported there
   topic: z.string().optional(), // the cloud of related work it belongs to (named by G.A.R.T.H., else inferred)
-  parentId: z.string().optional(), // the task it came from or builds on (a retry, fix or follow-up)
-  fromOperator: z.boolean().optional(), // the operator asked for it, so it hangs off G.A.R.T.H. too (unset: parentless, or a follow-up of a task that didn't fail)
+  parentIds: z.array(z.string()).optional(), // earlier tasks it came from or builds on (follow-ups, retries, fixes); any number, in any cloud
+  fromOperator: z.boolean().optional(), // the operator asked for it, so it hangs off G.A.R.T.H. too (unset: parentless, or following up a task that didn't fail)
   result: z.string().optional(),
   error: z.string().optional(),
   events: z.array(TaskEvent),
@@ -230,12 +230,15 @@ export function speakName(text: string): string {
 const failedOrCancelled = (t: Pick<Task, "status">) => t.status === "failed" || t.status === "cancelled";
 
 /**
- * Whether a task hangs off G.A.R.T.H. itself: it has no parent, or the operator asked for it (a follow-up
- * on an earlier result). A task that only exists because its parent failed hangs off the parent alone.
+ * Whether a task hangs off G.A.R.T.H. itself: it has no parents, or the operator asked for it (a follow-up
+ * on earlier results). A task that only exists because its parents failed hangs off them alone.
  */
-export function fromGarth(t: Pick<Task, "fromOperator">, parent?: Pick<Task, "status">): boolean {
-  return !parent || (t.fromOperator ?? !failedOrCancelled(parent));
+export function fromGarth(t: Pick<Task, "fromOperator">, parents: Array<Pick<Task, "status">>): boolean {
+  return !parents.length || (t.fromOperator ?? !parents.every(failedOrCancelled));
 }
+
+/** A task's parents. Tasks saved before parentIds existed (until HQ files them again) name one as parentId. */
+export const parentIdsOf = (t: Task): string[] => t.parentIds ?? ((t as { parentId?: string }).parentId ? [(t as { parentId?: string }).parentId!] : []);
 
 /** How a task relates to its parent, for the graph and the inspector. */
 export const lineageKind = (parent: Pick<Task, "status">): "retry" | "lineage" => (failedOrCancelled(parent) ? "retry" : "lineage");

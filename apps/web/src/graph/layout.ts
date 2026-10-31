@@ -1,5 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
-import { fromGarth, lineageKind, type Agent, type Outpost, type Snapshot, type Task } from "@hq/protocol";
+import { fromGarth, lineageKind, parentIdsOf, type Agent, type Outpost, type Snapshot, type Task } from "@hq/protocol";
 import { buildClouds, type Cloud } from "./clusters";
 
 /** link/cloud/offline: G.A.R.T.H. to a machine or a task; lineage: a task to one it led to (retry: after it failed). */
@@ -116,12 +116,12 @@ export function layout(s: Snapshot, openCloud: string | null): { nodes: AnyNode[
     });
     for (const { t, x, y } of local) {
       nodes.push({ id: t.id, type: "task", position: { x: cx + x, y: cy + y }, data: { task: t, open, dot } });
-      const parent = t.parentId ? byId.get(t.parentId) : undefined;
-      // from the task it came from; and from G.A.R.T.H. too when the operator asked for it
-      if (parent) {
+      const parents = parentIdsOf(t).flatMap((id) => byId.get(id) ?? []);
+      // from each task it came from, in whichever cloud; and from G.A.R.T.H. too when the operator asked for it
+      for (const parent of parents) {
         edges.push({ id: `${parent.id}-${t.id}`, source: parent.id, target: t.id, type: "conduit", data: { kind: lineageKind(parent), active: t.status === "running", trimStart: dot + 3, trimEnd: dot + 3 } });
       }
-      if (fromGarth(t, parent)) edges.push(link(`hq-${t.id}`, "hq", t.id, t.lane === "cloud" ? "cloud" : "link", t.status === "running", true, dot + 3));
+      if (fromGarth(t, parents)) edges.push(link(`hq-${t.id}`, "hq", t.id, t.lane === "cloud" ? "cloud" : "link", t.status === "running", true, dot + 3));
     }
   }
 
@@ -132,7 +132,7 @@ export function layout(s: Snapshot, openCloud: string | null): { nodes: AnyNode[
 function chain(clouds: Cloud[], tasks: Task[]): Cloud[] {
   const home = new Map(clouds.flatMap((c) => c.tasks.map((t) => [t.id, c.id] as const)));
   const kin = (a: string, b: string) =>
-    tasks.filter((t) => t.parentId && ((home.get(t.id) === a && home.get(t.parentId) === b) || (home.get(t.id) === b && home.get(t.parentId) === a))).length;
+    tasks.reduce((n, t) => n + parentIdsOf(t).filter((p) => (home.get(t.id) === a && home.get(p) === b) || (home.get(t.id) === b && home.get(p) === a)).length, 0);
   const left = [...clouds].sort((a, b) => a.tasks[0].createdAt - b.tasks[0].createdAt);
   const out: Cloud[] = [];
   while (left.length) {
