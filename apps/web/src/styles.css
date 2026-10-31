@@ -141,52 +141,53 @@ button, input, textarea, select { font: inherit; color: inherit; }
 }
 @keyframes scan { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 
-/* ───────── task clouds: related tasks as points, linked into a knowledge graph ───────── */
-.cloud {
-  --tone: 79, 209, 255;
-  position: relative; border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(var(--tone), 0.13), rgba(var(--tone), 0.05) 62%, rgba(var(--tone), 0.015) 92%, transparent);
-  transition: width 0.35s ease, height 0.35s ease;
-}
+/* ───────── task clouds: tasks as points, faint outlines around related work ───────── */
+.react-flow__node.cloud-wrap { pointer-events: none; cursor: default; }
+.cloud { --tone: 79, 209, 255; position: relative; }
 .cloud.running { --tone: 46, 230, 197; }
 .cloud.waiting { --tone: 255, 181, 71; }
-.cloud:not(.open) { cursor: zoom-in; }
-.cloud:not(.open):hover .cloud-rim { stroke: rgba(var(--tone), 0.6); }
 .cloud svg { position: absolute; inset: 0; overflow: visible; }
-.cloud-rim { fill: none; stroke: rgba(var(--tone), 0.28); stroke-width: 1; stroke-dasharray: 2 5; transition: stroke 0.2s; }
-.cloud.open .cloud-rim { stroke: rgba(var(--tone), 0.4); stroke-dasharray: 4 6; }
-.cl-link { stroke: rgb(var(--tone)); stroke-width: 1; }
-.cloud.open .cl-link { stroke-width: 1.4; }
-.pt .hit { fill: transparent; }
-.pt .dot { fill: var(--cyan); filter: drop-shadow(0 0 4px var(--cyan)); }
-.pt.done .dot { opacity: 0.7; }
-.pt.cloud .dot { fill: var(--violet); filter: drop-shadow(0 0 4px var(--violet)); }
-.pt.running .dot, .pt.queued .dot { fill: var(--teal); filter: drop-shadow(0 0 5px var(--teal)); }
-.pt.queued .dot { opacity: 0.6; }
-.pt.needs_input .dot { fill: var(--amber); filter: drop-shadow(0 0 6px var(--amber)); animation: blink 0.8s infinite; }
-.pt.failed .dot, .pt.cancelled .dot { fill: var(--red); filter: drop-shadow(0 0 4px var(--red)); }
-.pt.cancelled .dot { opacity: 0.55; }
-.pt .halo { fill: none; stroke: var(--teal); stroke-width: 1; transform-box: fill-box; transform-origin: center; animation: ping 1.6s ease-out infinite; }
-@keyframes ping { from { transform: scale(0.45); opacity: 0.9; } to { transform: scale(1.4); opacity: 0; } }
-.pt text { fill: var(--muted); font: 10px var(--mono); letter-spacing: 0.04em; text-anchor: middle; pointer-events: none; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
-.cloud.open .pt { cursor: pointer; }
-.cloud.open .pt:hover text, .pt.sel text { fill: var(--text); }
-.pt.sel .dot { stroke: #fff; stroke-width: 1.5; }
-.cloud-label {
-  position: absolute; left: 50%; top: calc(100% + 8px); transform: translateX(-50%);
-  display: flex; flex-direction: column; align-items: center; gap: 3px; white-space: nowrap;
+.cloud-outline {
+  fill: rgba(var(--tone), 0.025); stroke: rgba(var(--tone), 0.22); stroke-width: 1; stroke-dasharray: 3 6; stroke-linejoin: round;
+  pointer-events: visibleFill; cursor: zoom-in; transition: stroke 0.2s, fill 0.2s;
 }
-.cloud.open .cloud-label { top: auto; bottom: calc(100% + 10px); flex-direction: row; align-items: baseline; gap: 14px; }
-.cloud-label b { font: 600 13px var(--display); letter-spacing: 0.24em; text-transform: uppercase; color: rgb(var(--tone)); text-shadow: 0 0 12px rgba(var(--tone), 0.5); }
+.cloud-outline:hover { stroke: rgba(var(--tone), 0.5); fill: rgba(var(--tone), 0.05); }
+.cloud.open .cloud-outline { cursor: default; stroke: rgba(var(--tone), 0.32); fill: rgba(var(--tone), 0.035); }
+.cloud-label {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 3px; white-space: nowrap; pointer-events: none;
+}
+.cloud.open .cloud-label { flex-direction: row; align-items: baseline; gap: 14px; }
+.cloud-label b { font: 600 11px var(--display); letter-spacing: 0.26em; text-transform: uppercase; color: rgba(var(--tone), 0.75); }
+.cloud.open .cloud-label b { font-size: 13px; color: rgb(var(--tone)); text-shadow: 0 0 12px rgba(var(--tone), 0.5); }
 .cloud-label span { font: 9px var(--mono); letter-spacing: 0.2em; text-transform: uppercase; color: var(--muted); }
 .cloud-label button {
-  margin-top: 4px; padding: 3px 9px; cursor: pointer; background: rgba(var(--tone), 0.08); border: 1px solid rgba(var(--tone), 0.4);
+  pointer-events: auto; padding: 3px 9px; cursor: pointer; background: rgba(var(--tone), 0.08); border: 1px solid rgba(var(--tone), 0.4);
   color: rgb(var(--tone)); font: 600 9px var(--mono); letter-spacing: 0.18em; text-transform: uppercase;
 }
 .cloud-label button:hover { background: rgba(var(--tone), 0.2); }
-.relation-core { fill: none; stroke: rgba(155, 123, 255, 0.55); stroke-dasharray: 1 6; stroke-linecap: round; }
-.relation-glow { fill: none; stroke: rgba(155, 123, 255, 0.06); }
-.relation-end { fill: var(--violet); opacity: 0.8; }
+
+.tp { --c: var(--cyan); position: relative; border-radius: 50%; background: var(--c); box-shadow: 0 0 8px var(--c); }
+.tp.done { opacity: 0.75; }
+.tp.cloud { --c: var(--violet); }
+.tp.running, .tp.queued { --c: var(--teal); }
+.tp.queued { opacity: 0.6; }
+.tp.needs_input { --c: var(--amber); animation: blink 0.8s infinite; }
+.tp.failed, .tp.cancelled { --c: var(--red); }
+.tp.cancelled { opacity: 0.55; }
+.tp::before { content: ""; position: absolute; inset: -9px; border-radius: 50%; } /* bigger click target */
+.tp .halo { position: absolute; inset: -7px; border-radius: 50%; border: 1px solid var(--teal); animation: ping 1.6s ease-out infinite; will-change: transform; }
+@keyframes ping { from { transform: scale(0.45); opacity: 0.9; } to { transform: scale(1.4); opacity: 0; } }
+.tp span {
+  position: absolute; left: 50%; top: calc(100% + 6px); transform: translateX(-50%); white-space: nowrap; pointer-events: none;
+  font: 10px var(--mono); letter-spacing: 0.04em; color: var(--muted); text-shadow: 0 0 4px var(--bg), 0 0 4px var(--bg);
+}
+.react-flow__node:hover .tp span, .react-flow__node.selected .tp span { color: var(--text); }
+.react-flow__node.selected .tp { outline: 1.5px solid #fff; outline-offset: 3px; }
+.conduit.lineage .conduit-core { stroke: rgba(219, 231, 246, 0.38); }
+.conduit.lineage .conduit-glow { stroke: rgba(219, 231, 246, 0.04); stroke-width: 5; }
+.conduit.retry .conduit-core { stroke: rgba(255, 92, 122, 0.55); stroke-dasharray: 4 4; }
+.conduit.retry .conduit-glow { stroke: rgba(255, 92, 122, 0.06); stroke-width: 5; }
 
 /* ───────── command line ───────── */
 .command {

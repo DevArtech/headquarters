@@ -2,6 +2,7 @@ import { Background, BackgroundVariant, ReactFlow, useReactFlow, type Node } fro
 import { useEffect, useMemo } from "react";
 import { useStore } from "../store";
 import { edgeTypes } from "./edges";
+import { cloudId } from "./clusters";
 import { CLOUD_NODE, layout } from "./layout";
 import { nodeTypes } from "./nodes";
 
@@ -19,7 +20,7 @@ export function Graph() {
   // a task picked from elsewhere (a notification) opens the cloud it lives in
   const selTopic = selected?.kind === "task" ? state?.tasks.find((t) => t.id === selected.id)?.topic : undefined;
   useEffect(() => {
-    if (selTopic) setCloud(selTopic.trim().toLowerCase());
+    if (selTopic) setCloud(cloudId(selTopic));
   }, [selTopic, setCloud]);
   // a cloud that no longer exists can't stay open
   useEffect(() => {
@@ -36,11 +37,11 @@ export function Graph() {
       select(null);
       document.getElementById("garth-input")?.focus();
     } else if (n.type === "cloud") {
-      // clicking a cloud opens it; its points are clicked individually once it's open
+      // clicking a cloud's outline opens it; clicking a point inspects that task (and opens its cloud)
       const id = n.id.slice(CLOUD_NODE.length);
       if (openCloud !== id) setCloud(id);
       select(null);
-    } else select({ kind: n.type as "outpost" | "agent", id: n.id });
+    } else select({ kind: n.type as "outpost" | "task" | "agent", id: n.id });
   };
 
   return (

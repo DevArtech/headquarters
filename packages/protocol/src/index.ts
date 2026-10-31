@@ -72,7 +72,7 @@ export const Task = z.object({
   agentId: z.string().optional(),
   channelId: z.string().optional(), // G.A.R.T.H. channel that dispatched it; results are reported there
   topic: z.string().optional(), // the cloud of related work it belongs to (named by G.A.R.T.H., else inferred)
-  relatedTo: z.array(z.string()).optional(), // earlier tasks it builds on: links in the task graph
+  parentId: z.string().optional(), // the task this one exists because of (a retry, fix or follow-up); unset = straight from G.A.R.T.H.
   result: z.string().optional(),
   error: z.string().optional(),
   events: z.array(TaskEvent),

@@ -2,7 +2,7 @@ import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { BRAIN_NAME, type TaskStatus } from "@hq/protocol";
 import { Orb } from "../components/Orb";
 import { activeChannelOf, useStore } from "../store";
-import type { AgentNode, CloudNode, HqNode, OutpostNode } from "./layout";
+import type { AgentNode, CloudNode, HqNode, OutpostNode, TaskNode } from "./layout";
 
 const CENTER = { top: "50%", left: "50%", transform: "translate(-50%, -50%)" };
 const handles = (
@@ -95,23 +95,17 @@ export function OutpostNodeView({ data }: NodeProps<OutpostNode>) {
 }
 
 /**
- * A cloud of related tasks. Closed, it's a small constellation: one point per task, coloured by status,
- * with the links between them. Click it open and the same constellation grows to full size with every
- * task named; click a point to inspect that task.
+ * A cloud of related tasks: just a faint outline around its points, and its name. Click it to open it up:
+ * its points spread out and are named.
  */
 export function CloudNodeView({ data }: NodeProps<CloudNode>) {
-  const { cloud, r, open } = data;
-  const selected = useStore((s) => (s.selected?.kind === "task" ? s.selected.id : null));
-  const select = useStore((s) => s.select);
+  const { cloud, open, outline, half, top, bottom } = data;
   const setCloud = useStore((s) => s.setCloud);
   const count = (st: TaskStatus) => cloud.tasks.filter((t) => t.status === st).length;
   const running = count("running") + count("queued");
   const waiting = count("needs_input");
   const failed = count("failed");
   const tone = waiting ? "waiting" : running ? "running" : "idle";
-  const spread = r; // points live in the unit disk (radius ≤ 0.8): scale them to the cloud
-  const at = (id: string) => cloud.points.get(id) ?? { x: 0, y: 0 };
-  const dot = open ? 6 : Math.max(2.6, Math.min(4.2, 9 / Math.sqrt(cloud.tasks.length)));
   const stats = [
     `${cloud.tasks.length} task${cloud.tasks.length === 1 ? "" : "s"}`,
     running && `${running} running`,
@@ -119,43 +113,28 @@ export function CloudNodeView({ data }: NodeProps<CloudNode>) {
     failed && `${failed} failed`,
   ].filter(Boolean).join(" · ");
   return (
-    <div className={`cloud ${tone} ${open ? "open" : ""}`} style={{ width: r * 2, height: r * 2 }} title={open ? undefined : `${cloud.name}: click to open`}>
+    <div className={`cloud ${tone} ${open ? "open" : ""}`} style={{ width: half * 2, height: half * 2 }}>
       {handles}
-      <svg viewBox={`${-r} ${-r} ${r * 2} ${r * 2}`} width={r * 2} height={r * 2}>
-        <circle r={r - 1} className="cloud-rim" />
-        {cloud.links.map((l) => {
-          const a = at(l.a), b = at(l.b);
-          return (
-            <line key={`${l.a}-${l.b}`} x1={a.x * spread} y1={a.y * spread} x2={b.x * spread} y2={b.y * spread} className="cl-link" style={{ opacity: Math.min(0.9, 0.25 + l.weight * 0.35) }}>
-              <title>{l.why.join(", ")}</title>
-            </line>
-          );
-        })}
-        {cloud.tasks.map((t) => {
-          const p = at(t.id);
-          return (
-            <g
-              key={t.id}
-              className={`pt ${t.status} ${t.lane} ${t.id === selected ? "sel" : ""}`}
-              transform={`translate(${p.x * spread} ${p.y * spread})`}
-              onClick={open ? (e) => (e.stopPropagation(), select({ kind: "task", id: t.id })) : undefined}
-            >
-              <title>{`${t.title} — ${TASK_STATE[t.status]}`}</title>
-              <circle r={Math.max(dot * 2.4, 12)} className="hit" />
-              {t.status === "running" && <circle r={dot * 2.2} className="halo" />}
-              <circle r={dot} className="dot" />
-              {open && <text y={dot + 15}>{t.title.length > 22 ? t.title.slice(0, 21) + "…" : t.title}</text>}
-            </g>
-          );
-        })}
+      <svg viewBox={`${-half} ${-half} ${half * 2} ${half * 2}`} width={half * 2} height={half * 2}>
+        <path d={outline} className="cloud-outline">{!open && <title>{`${cloud.name}: click to open`}</title>}</path>
       </svg>
-      <div className="cloud-label">
+      <div className="cloud-label" style={open ? { bottom: half - top + 8 } : { top: half + bottom + 6 }}>
         <b>{cloud.name}</b>
         <span>{stats}</span>
-        {open && (
-          <button className="nodrag nopan" onClick={(e) => (e.stopPropagation(), setCloud(null))}>close ×</button>
-        )}
+        {open && <button className="nodrag nopan" onClick={(e) => (e.stopPropagation(), setCloud(null))}>close ×</button>}
       </div>
+    </div>
+  );
+}
+
+/** One task: a point coloured by its status, named once its cloud is open. */
+export function TaskNodeView({ data }: NodeProps<TaskNode>) {
+  const { task: t, open, dot } = data;
+  return (
+    <div className={`tp ${t.status} ${t.lane} ${open ? "open" : ""}`} style={{ width: dot * 2, height: dot * 2 }} title={`${t.title} — ${TASK_STATE[t.status]}`}>
+      {handles}
+      {t.status === "running" && <i className="halo" />}
+      {open && <span>{t.title.length > 24 ? t.title.slice(0, 23) + "…" : t.title}</span>}
     </div>
   );
 }
@@ -176,4 +155,4 @@ export function AgentNodeView({ data }: NodeProps<AgentNode>) {
   );
 }
 
-export const nodeTypes = { hq: HqNodeView, outpost: OutpostNodeView, agent: AgentNodeView, cloud: CloudNodeView };
+export const nodeTypes = { hq: HqNodeView, outpost: OutpostNodeView, agent: AgentNodeView, task: TaskNodeView, cloud: CloudNodeView };

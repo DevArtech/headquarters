@@ -1,5 +1,5 @@
 import type { Harness, Lane, Task, TaskEvent } from "@hq/protocol";
-import { inferTopic, newId } from "@hq/protocol";
+import { inferTopic, newId, taskTerms, termSimilarity } from "@hq/protocol";
 import type { Fleet } from "./fleet.js";
 import type { World } from "./world.js";
 
@@ -14,32 +14,58 @@ export interface NewTask {
   cwd?: string;
   createdBy: "user" | "garth";
   channelId?: string;
-  topic?: string; // cloud of related work; inferred from earlier tasks when not given
-  relatedTo?: string[];
+  topic?: string; // cloud of related work; the parent's, or inferred from earlier tasks, when not given
+  parentId?: string; // the task this one exists because of; a retry of a failed task is found when not given
+}
+
+const RETRY_WINDOW = 3 * 3600_000;
+
+/**
+ * The failed task a new one retries, when G.A.R.T.H. didn't say: the latest task in the same channel that
+ * failed or was cancelled shortly before, under the same title or with much the same instruction, and that
+ * nothing has retried yet.
+ */
+function retryOf(t: Pick<Task, "title" | "instruction" | "channelId">, at: number, earlier: Task[]): Task | undefined {
+  const terms = taskTerms(t);
+  return earlier
+    .filter((e) =>
+      (e.status === "failed" || e.status === "cancelled") && e.channelId === t.channelId &&
+      e.createdAt < at && at - e.updatedAt < RETRY_WINDOW && e.updatedAt <= at &&
+      !earlier.some((x) => x.parentId === e.id) &&
+      (e.title.trim().toLowerCase() === t.title.trim().toLowerCase() || termSimilarity(terms, taskTerms(e)) >= 0.5))
+    .sort((a, b) => b.createdAt - a.createdAt)[0];
 }
 
 /** Task lifecycle: create → dispatch to an Outpost → ingest agent events → finish → notify. */
 export class Tasks {
   constructor(private world: World, private fleet: Fleet) {
     world.on("agent.event", (m: { taskId: string; agentId: string; event: TaskEvent }) => this.onEvent(m));
-    // tasks from before topics existed: sort them into clouds, oldest first, as if they had just been made
+    // tasks from before topics and parents existed: file them oldest first, as if they had just been made
     const all = [...world.tasks.values()].sort((a, b) => a.createdAt - b.createdAt);
-    if (all.some((t) => !t.topic)) {
-      all.forEach((t, i) => (t.topic ??= inferTopic(t, all.slice(0, i))));
-      world.changed();
-    }
+    let filed = false;
+    all.forEach((t, i) => {
+      const earlier = all.slice(0, i);
+      if (!t.topic) (t.topic = inferTopic(t, earlier)), (filed = true);
+      const parent = t.parentId ? undefined : retryOf(t, t.createdAt, earlier);
+      if (parent) (t.parentId = parent.id), (filed = true);
+    });
+    if (filed) world.changed();
   }
 
-  /** The topic to file a new task under: an existing topic matching the name given (any case), else the name, else inferred. */
-  private topicFor(input: NewTask): string {
+  /**
+   * The topic to file a new task under: an existing topic matching the name given (any case), else the
+   * name, else its parent's, else inferred.
+   */
+  private topicFor(input: NewTask, parent?: Task): string {
     const earlier = [...this.world.tasks.values()];
     const name = input.topic?.trim();
-    if (!name) return inferTopic(input, earlier);
+    if (!name) return parent?.topic ?? inferTopic(input, earlier);
     return earlier.find((t) => t.topic?.toLowerCase() === name.toLowerCase())?.topic ?? name;
   }
 
   create(input: NewTask): Task {
     const now = Date.now();
+    const parent = (input.parentId && this.world.tasks.get(input.parentId)) || retryOf(input, now, [...this.world.tasks.values()]);
     const task: Task = {
       id: newId("t_"),
       title: input.title,
@@ -51,8 +77,8 @@ export class Tasks {
       status: "queued",
       createdBy: input.createdBy,
       channelId: input.channelId,
-      topic: this.topicFor(input),
-      relatedTo: input.relatedTo?.filter((id) => this.world.tasks.has(id)),
+      topic: this.topicFor(input, parent),
+      parentId: parent?.id,
       createdAt: now,
       updatedAt: now,
       events: [],

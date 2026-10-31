@@ -28,8 +28,9 @@ const Row = ({ k, v }: { k: string; v: string }) => <div className="row"><span>{
 function TaskView({ t, all }: { t: Task; all: Task[] }) {
   const [reply, setReply] = useState("");
   const select = useStore((s) => s.select);
-  // explicit links both ways: what this task builds on, and what was built on it
-  const linked = all.filter((x) => t.relatedTo?.includes(x.id) || x.relatedTo?.includes(t.id));
+  // its lineage: the task it exists because of (none: G.A.R.T.H. started it), and the tasks it led to
+  const parent = t.parentId ? all.find((x) => x.id === t.parentId) : undefined;
+  const children = all.filter((x) => x.parentId === t.id);
   const active = t.status === "running" || t.status === "needs_input" || t.status === "queued";
   return (
     <div className="inspector">
@@ -39,11 +40,14 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
       <Row k="where" v={`${t.harness} · ${t.lane}`} />
       <Row k="cwd" v={t.cwd ?? "~"} />
       <Row k="id" v={t.id} />
-      {linked.length > 0 && (
-        <div className="files">
-          {linked.map((x) => <div key={x.id} className="d" onClick={() => select({ kind: "task", id: x.id })}>⟷ {x.title}</div>)}
-        </div>
-      )}
+      <div className="files">
+        {parent ? (
+          <div className="d" onClick={() => select({ kind: "task", id: parent.id })}>↖ from: {parent.title} ({parent.status})</div>
+        ) : (
+          <div>↖ from: G.A.R.T.H.</div>
+        )}
+        {children.map((x) => <div key={x.id} className="d" onClick={() => select({ kind: "task", id: x.id })}>↘ led to: {x.title} ({x.status})</div>)}
+      </div>
       <pre>{t.instruction}</pre>
       {t.result && <><div className="row"><span>result</span></div><pre>{t.result}</pre></>}
       {t.error && <><div className="row"><span>error</span></div><pre style={{ color: "var(--red)" }}>{t.error}</pre></>}
