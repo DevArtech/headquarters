@@ -28,7 +28,7 @@ export const TOOLS: Tool[] = [
         lane: { type: "string", enum: ["local", "cloud"], description: "Default local" },
         cwd: str("Working directory on the outpost (optional)"),
         topic: str("The cloud of related work this belongs to, 1-3 words (e.g. \"Auth\", \"World models\"). Reuse one from fleet_status when the work fits; name a new one only for a new area. Omit to use the parent's."),
-        parentId: str("The task this one exists because of: a retry of one that failed, a fix or follow-up its result called for. Omit when it comes straight from the operator's request."),
+        parentId: str("The earlier task this builds on or exists because of: a follow-up or deeper dive on its result, a retry, a fix. Omit only for fresh work."),
       },
       required: ["title", "instruction", "outpostId", "harness"],
     },
@@ -140,6 +140,11 @@ export const TOOLS: Tool[] = [
 ];
 
 export type ToolContext = { channelId: string };
+
+/** What started a channel's current turn: the operator (a message, or a decision about a task), or a task's result. */
+export type TurnCause = { operator: boolean; taskId?: string };
+/** Set by G.A.R.T.H. for the length of each turn, so the tasks it dispatches know where they came from. */
+export const turnCause = new Map<string, TurnCause>();
 export type ToolRunner = (name: string, input: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
 
 const iso = (ts: number) => new Date(ts).toISOString().slice(0, 16).replace("T", " ");
@@ -163,10 +168,12 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         };
       }
       case "dispatch_task": {
+        // a turn started by a task's result makes that task the parent unless another is named
+        const cause = turnCause.get(ctx.channelId);
         const task = tasks.create({
           title: s("title")!, instruction: s("instruction")!, outpostId: s("outpostId")!,
           harness: s("harness") as Task["harness"], lane: (s("lane") as Task["lane"]) ?? "local", cwd: s("cwd"), createdBy: "garth",
-          channelId: ctx.channelId, topic: s("topic"), parentId: s("parentId"),
+          channelId: ctx.channelId, topic: s("topic"), parentId: s("parentId") ?? cause?.taskId, fromOperator: cause?.operator,
         });
         await tasks.dispatch(task);
         return { taskId: task.id, status: task.status, error: task.error };

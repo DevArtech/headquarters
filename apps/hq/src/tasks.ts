@@ -15,7 +15,8 @@ export interface NewTask {
   createdBy: "user" | "garth";
   channelId?: string;
   topic?: string; // cloud of related work; the parent's, or inferred from earlier tasks, when not given
-  parentId?: string; // the task this one exists because of; a retry of a failed task is found when not given
+  parentId?: string; // the task it came from or builds on; a retry or follow-up is looked for when not given
+  fromOperator?: boolean; // the operator asked for it (false: a task's result led G.A.R.T.H. to it)
 }
 
 const RETRY_WINDOW = 3 * 3600_000;
@@ -36,6 +37,29 @@ function retryOf(t: Pick<Task, "title" | "instruction" | "channelId">, at: numbe
     .sort((a, b) => b.createdAt - a.createdAt)[0];
 }
 
+const FOLLOW_UP_WINDOW = 24 * 3600_000;
+const paths = (text: string) => text.match(/(?:~|\/)[\w.@-]+(?:\/[\w.@-]+)+/g) ?? [];
+
+/**
+ * The finished task a new one follows up, when G.A.R.T.H. didn't say: a task from the same channel in the
+ * last day that it plainly builds on — it cites a file from that task's result, or reads like its work or
+ * its result (more so under the same topic). The strongest match wins.
+ */
+function followUpOf(t: Pick<Task, "title" | "instruction" | "channelId" | "topic">, at: number, earlier: Task[]): Task | undefined {
+  const terms = taskTerms(t);
+  let best: { task?: Task; score: number } = { score: 0.35 };
+  for (const e of earlier) {
+    if (e.status !== "done" || e.channelId !== t.channelId || e.updatedAt > at || at - e.updatedAt > FOLLOW_UP_WINDOW) continue;
+    const result = e.result ?? "";
+    const score =
+      Math.max(termSimilarity(terms, taskTerms(e)), termSimilarity(terms, taskTerms({ title: e.title, instruction: result }))) +
+      (t.topic && t.topic.toLowerCase() === e.topic?.toLowerCase() ? 0.15 : 0) +
+      (paths(result).some((p) => t.instruction.includes(p)) ? 0.5 : 0);
+    if (score > best.score) best = { task: e, score };
+  }
+  return best.task;
+}
+
 /** Task lifecycle: create → dispatch to an Outpost → ingest agent events → finish → notify. */
 export class Tasks {
   constructor(private world: World, private fleet: Fleet) {
@@ -46,7 +70,7 @@ export class Tasks {
     all.forEach((t, i) => {
       const earlier = all.slice(0, i);
       if (!t.topic) (t.topic = inferTopic(t, earlier)), (filed = true);
-      const parent = t.parentId ? undefined : retryOf(t, t.createdAt, earlier);
+      const parent = t.parentId ? undefined : retryOf(t, t.createdAt, earlier) ?? (t.fromOperator !== false ? followUpOf(t, t.createdAt, earlier) : undefined);
       if (parent) (t.parentId = parent.id), (filed = true);
     });
     if (filed) world.changed();
@@ -65,7 +89,11 @@ export class Tasks {
 
   create(input: NewTask): Task {
     const now = Date.now();
-    const parent = (input.parentId && this.world.tasks.get(input.parentId)) || retryOf(input, now, [...this.world.tasks.values()]);
+    const earlier = [...this.world.tasks.values()];
+    const parent =
+      (input.parentId && this.world.tasks.get(input.parentId)) ||
+      retryOf(input, now, earlier) ||
+      (input.fromOperator !== false ? followUpOf(input, now, earlier) : undefined);
     const task: Task = {
       id: newId("t_"),
       title: input.title,
@@ -79,6 +107,7 @@ export class Tasks {
       channelId: input.channelId,
       topic: this.topicFor(input, parent),
       parentId: parent?.id,
+      ...(input.fromOperator !== undefined ? { fromOperator: input.fromOperator } : {}),
       createdAt: now,
       updatedAt: now,
       events: [],

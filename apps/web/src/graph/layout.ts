@@ -1,5 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
-import type { Agent, Outpost, Snapshot, Task } from "@hq/protocol";
+import { fromGarth, lineageKind, type Agent, type Outpost, type Snapshot, type Task } from "@hq/protocol";
 import { buildClouds, type Cloud } from "./clusters";
 
 /** link/cloud/offline: G.A.R.T.H. to a machine or a task; lineage: a task to one it led to (retry: after it failed). */
@@ -117,12 +117,11 @@ export function layout(s: Snapshot, openCloud: string | null): { nodes: AnyNode[
     for (const { t, x, y } of local) {
       nodes.push({ id: t.id, type: "task", position: { x: cx + x, y: cy + y }, data: { task: t, open, dot } });
       const parent = t.parentId ? byId.get(t.parentId) : undefined;
+      // from the task it came from; and from G.A.R.T.H. too when the operator asked for it
       if (parent) {
-        const kind = parent.status === "failed" || parent.status === "cancelled" ? "retry" : "lineage";
-        edges.push({ id: `${parent.id}-${t.id}`, source: parent.id, target: t.id, type: "conduit", data: { kind, active: t.status === "running", trimStart: dot + 3, trimEnd: dot + 3 } });
-      } else {
-        edges.push(link(`hq-${t.id}`, "hq", t.id, t.lane === "cloud" ? "cloud" : "link", t.status === "running", true, dot + 3));
+        edges.push({ id: `${parent.id}-${t.id}`, source: parent.id, target: t.id, type: "conduit", data: { kind: lineageKind(parent), active: t.status === "running", trimStart: dot + 3, trimEnd: dot + 3 } });
       }
+      if (fromGarth(t, parent)) edges.push(link(`hq-${t.id}`, "hq", t.id, t.lane === "cloud" ? "cloud" : "link", t.status === "running", true, dot + 3));
     }
   }
 

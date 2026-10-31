@@ -7,7 +7,7 @@ import { AcpBrain, antigravityAgent, antigravitySignedIn, sweepAgentTemp } from 
 import { ClaudeCodeBrain, type Sink } from "./garth-cc.js";
 import { CursorBrain, cursorSignedIn } from "./garth-cursor.js";
 import { CodexBrain } from "./garth-codex.js";
-import { TOOLS, createToolRunner, type ToolRunner } from "./garth-tools.js";
+import { TOOLS, createToolRunner, turnCause, type ToolRunner, type TurnCause } from "./garth-tools.js";
 import type { Fleet } from "./fleet.js";
 import type { Tasks } from "./tasks.js";
 import type { BrainChoice, World } from "./world.js";
@@ -117,6 +117,7 @@ export class Garth {
         this.event(
           task.channelId ?? world.lastTurnChannel,
           `Task ${task.id} "${task.title}" finished with status ${task.status}. ${task.status === "done" ? "Result:\n" + (task.result ?? "").slice(0, 4000) : "Error: " + task.error}`,
+          { operator: false, taskId: task.id },
         );
       } else {
         world.notify({ level: "success", title: `Done: ${task.title}`, body: (task.result ?? "").slice(0, 300), taskId: task.id });
@@ -246,26 +247,32 @@ export class Garth {
   handleUser(channelId: string | undefined, text: string) {
     const id = this.world.channel(channelId).id;
     this.world.say(id, "user", text);
-    this.enqueue(id, text);
+    this.enqueue(id, text, { operator: true });
   }
 
   /** Operator answered a decision; routed to the channel that asked. */
   handleDecision(channelId: string | undefined, question: string, answer: string, taskId?: string) {
     const id = this.world.channel(channelId).id;
     this.world.say(id, "user", answer);
-    this.enqueue(id, `[decision] "${question}" → ${answer}${taskId ? ` (task ${taskId})` : ""}`);
+    this.enqueue(id, `[decision] "${question}" → ${answer}${taskId ? ` (task ${taskId})` : ""}`, { operator: true, taskId });
   }
 
   /** Something happened that G.A.R.T.H. should know about (task results, restarts, typecheck failures). */
-  event(channelId: string | undefined, text: string) {
-    this.enqueue(this.world.channel(channelId).id, `[event] ${text}`);
+  event(channelId: string | undefined, text: string, cause?: TurnCause) {
+    this.enqueue(this.world.channel(channelId).id, `[event] ${text}`, cause);
   }
 
-  private enqueue(channelId: string, text: string) {
+  private enqueue(channelId: string, text: string, cause?: TurnCause) {
     this.chain(channelId, async () => {
       const context = this.handoffs.get(channelId);
       this.handoffs.delete(channelId);
-      await this.turn(channelId, this.runtime(channelId), (context ?? "") + text);
+      // tasks dispatched during the turn are linked to what started it (see dispatch_task)
+      if (cause) turnCause.set(channelId, cause);
+      try {
+        await this.turn(channelId, this.runtime(channelId), (context ?? "") + text);
+      } finally {
+        turnCause.delete(channelId);
+      }
     });
   }
 

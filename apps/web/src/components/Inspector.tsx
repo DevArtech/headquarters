@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Harness, Outpost, Task } from "@hq/protocol";
+import { fromGarth, lineageKind, type Harness, type Outpost, type Task } from "@hq/protocol";
 import { post, useStore } from "../store";
 
 export function Inspector() {
@@ -41,10 +41,11 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
       <Row k="cwd" v={t.cwd ?? "~"} />
       <Row k="id" v={t.id} />
       <div className="files">
-        {parent ? (
-          <div className="d" onClick={() => select({ kind: "task", id: parent.id })}>↖ from: {parent.title} ({parent.status})</div>
-        ) : (
-          <div>↖ from: G.A.R.T.H.</div>
+        {fromGarth(t, parent) && <div>↖ from: G.A.R.T.H.{parent ? ", at your request" : ""}</div>}
+        {parent && (
+          <div className="d" onClick={() => select({ kind: "task", id: parent.id })}>
+            ↖ {lineageKind(parent) === "retry" ? "retry of" : "builds on"}: {parent.title} ({parent.status})
+          </div>
         )}
         {children.map((x) => <div key={x.id} className="d" onClick={() => select({ kind: "task", id: x.id })}>↘ led to: {x.title} ({x.status})</div>)}
       </div>

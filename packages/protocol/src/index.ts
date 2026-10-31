@@ -72,7 +72,8 @@ export const Task = z.object({
   agentId: z.string().optional(),
   channelId: z.string().optional(), // G.A.R.T.H. channel that dispatched it; results are reported there
   topic: z.string().optional(), // the cloud of related work it belongs to (named by G.A.R.T.H., else inferred)
-  parentId: z.string().optional(), // the task this one exists because of (a retry, fix or follow-up); unset = straight from G.A.R.T.H.
+  parentId: z.string().optional(), // the task it came from or builds on (a retry, fix or follow-up)
+  fromOperator: z.boolean().optional(), // the operator asked for it, so it hangs off G.A.R.T.H. too (unset: parentless, or a follow-up of a task that didn't fail)
   result: z.string().optional(),
   error: z.string().optional(),
   events: z.array(TaskEvent),
@@ -223,6 +224,21 @@ export function speakName(text: string): string {
     .replace(/\bG\s*\.\s*A\s*\.\s*R\s*\.\s*T\s*\.\s*H\b/gi, "GARTH")
     .replace(/GARTH\.(?=\s+[a-z]|['’,;:)])/g, "GARTH");
 }
+
+// ───────────────────── task lineage ─────────────────────
+
+const failedOrCancelled = (t: Pick<Task, "status">) => t.status === "failed" || t.status === "cancelled";
+
+/**
+ * Whether a task hangs off G.A.R.T.H. itself: it has no parent, or the operator asked for it (a follow-up
+ * on an earlier result). A task that only exists because its parent failed hangs off the parent alone.
+ */
+export function fromGarth(t: Pick<Task, "fromOperator">, parent?: Pick<Task, "status">): boolean {
+  return !parent || (t.fromOperator ?? !failedOrCancelled(parent));
+}
+
+/** How a task relates to its parent, for the graph and the inspector. */
+export const lineageKind = (parent: Pick<Task, "status">): "retry" | "lineage" => (failedOrCancelled(parent) ? "retry" : "lineage");
 
 // ───────────────────── task topics ─────────────────────
 

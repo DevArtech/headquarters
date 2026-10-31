@@ -1,4 +1,4 @@
-import type { Task } from "@hq/protocol";
+import { fromGarth, type Task } from "@hq/protocol";
 
 /**
  * A cloud of related tasks: one topic, and where each of its tasks sits. Points are in the unit disk,
@@ -38,7 +38,10 @@ function structure(tasks: Task[]) {
       depth.set(t.id, p ? (depth.get(p.id) ?? 0) + 1 : 0);
     }
     const links = g.tasks.filter((t) => t.parentId && mine.has(t.parentId)).map((t) => [t.parentId!, t.id] as const);
-    return { id, name: g.name, ids: g.tasks.map((t) => t.id), points: place(g.tasks.map((t) => t.id), links, depth) };
+    // follow-ups the operator asked for hang off G.A.R.T.H. and their parent both: off to one side, so
+    // G.A.R.T.H.'s line to them doesn't run over the tasks before them
+    const aside = new Set(g.tasks.filter((t) => t.parentId && byId.has(t.parentId) && fromGarth(t, byId.get(t.parentId))).map((t) => t.id));
+    return { id, name: g.name, ids: g.tasks.map((t) => t.id), points: place(g.tasks.map((t) => t.id), links, depth, aside) };
   });
 }
 
@@ -47,7 +50,7 @@ function structure(tasks: Task[]) {
  * together, the cloud holds them in, deeper tasks drift away from G.A.R.T.H.) from a golden-angle spiral,
  * so the same tasks always land in the same places.
  */
-function place(ids: string[], links: ReadonlyArray<readonly [string, string]>, depth: Map<string, number>): Map<string, { x: number; y: number }> {
+function place(ids: string[], links: ReadonlyArray<readonly [string, string]>, depth: Map<string, number>, aside: Set<string>): Map<string, { x: number; y: number }> {
   const n = ids.length;
   const p = ids.map((_, i) => {
     const r = n === 1 ? 0 : 0.75 * Math.sqrt((i + 0.5) / n);
@@ -60,6 +63,9 @@ function place(ids: string[], links: ReadonlyArray<readonly [string, string]>, d
     const deepest = Math.max(...depth.values());
     // where along the axis away from G.A.R.T.H. each depth belongs: roots near, the last generation far
     const lane = ids.map((id) => (deepest ? -0.45 + (1.05 * (depth.get(id) ?? 0)) / deepest : 0));
+    // sideways: tasks set aside alternate between the two sides of the axis
+    let sides = 0;
+    const side = ids.map((id) => (aside.has(id) ? (sides++ % 2 ? -0.5 : 0.5) : null));
     for (let step = 0; step < 220; step++) {
       const cool = 1 - step / 220;
       const f = p.map(() => ({ x: 0, y: 0 }));
@@ -78,7 +84,8 @@ function place(ids: string[], links: ReadonlyArray<readonly [string, string]>, d
       for (let i = 0; i < n; i++) {
         const gx = deepest ? (lane[i] - p[i].x) * 0.3 : -p[i].x * 0.3;
         const mx = Math.max(-0.08, Math.min(0.08, f[i].x + gx)) * cool;
-        const my = Math.max(-0.08, Math.min(0.08, f[i].y - p[i].y * 0.3)) * cool;
+        const gy = side[i] === null ? -p[i].y * 0.3 : (side[i]! - p[i].y) * 0.3;
+        const my = Math.max(-0.08, Math.min(0.08, f[i].y + gy)) * cool;
         p[i].x += mx, p[i].y += my;
         const d = Math.hypot(p[i].x, p[i].y);
         if (d > 0.8) (p[i].x *= 0.8 / d), (p[i].y *= 0.8 / d);
