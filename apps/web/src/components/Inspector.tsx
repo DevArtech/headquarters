@@ -12,7 +12,7 @@ export function Inspector() {
   }
   if (sel.kind === "task") {
     const t = state.tasks.find((x) => x.id === sel.id);
-    return t ? <TaskView t={t} /> : null;
+    return t ? <TaskView t={t} all={state.tasks} /> : null;
   }
   const a = state.agents.find((x) => x.id === sel.id);
   return a ? (
@@ -25,16 +25,25 @@ export function Inspector() {
 
 const Row = ({ k, v }: { k: string; v: string }) => <div className="row"><span>{k}</span><b>{v}</b></div>;
 
-function TaskView({ t }: { t: Task }) {
+function TaskView({ t, all }: { t: Task; all: Task[] }) {
   const [reply, setReply] = useState("");
+  const select = useStore((s) => s.select);
+  // explicit links both ways: what this task builds on, and what was built on it
+  const linked = all.filter((x) => t.relatedTo?.includes(x.id) || x.relatedTo?.includes(t.id));
   const active = t.status === "running" || t.status === "needs_input" || t.status === "queued";
   return (
     <div className="inspector">
       <div className="h">{t.title}</div>
       <Row k="status" v={t.status} />
+      <Row k="cloud" v={t.topic ?? "—"} />
       <Row k="where" v={`${t.harness} · ${t.lane}`} />
       <Row k="cwd" v={t.cwd ?? "~"} />
       <Row k="id" v={t.id} />
+      {linked.length > 0 && (
+        <div className="files">
+          {linked.map((x) => <div key={x.id} className="d" onClick={() => select({ kind: "task", id: x.id })}>⟷ {x.title}</div>)}
+        </div>
+      )}
       <pre>{t.instruction}</pre>
       {t.result && <><div className="row"><span>result</span></div><pre>{t.result}</pre></>}
       {t.error && <><div className="row"><span>error</span></div><pre style={{ color: "var(--red)" }}>{t.error}</pre></>}

@@ -13,7 +13,9 @@ interface UiState {
   voiceOn: boolean;
   activeChannelId: string | null; // the channel the operator is looking at (remembered per browser)
   selected: Selection;
+  openCloud: string | null; // the cloud of tasks opened up on the graph, if any
   select(s: Selection): void;
+  setCloud(id: string | null): void;
   setVoice(on: boolean): void;
   setChannel(id: string): void;
 }
@@ -56,7 +58,9 @@ export const useStore = create<UiState>((set) => ({
   voiceOn: tts.enabled,
   activeChannelId: savedChannel(),
   selected: null,
+  openCloud: null,
   select: (selected) => set({ selected }),
+  setCloud: (openCloud) => set({ openCloud }),
   setChannel: (id) => {
     try {
       localStorage.setItem("garth.channel", id);

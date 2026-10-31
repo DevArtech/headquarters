@@ -27,6 +27,8 @@ export const TOOLS: Tool[] = [
         harness: { type: "string", enum: ["claude", "codex", "shell"] },
         lane: { type: "string", enum: ["local", "cloud"], description: "Default local" },
         cwd: str("Working directory on the outpost (optional)"),
+        topic: str("The cloud of related work this belongs to, 1-3 words (e.g. \"Auth\", \"Voice\", \"World models\"). Reuse a topic from fleet_status when the work fits one; name a new one only for a new area. Inferred if omitted."),
+        relatedTo: { type: "array", items: { type: "string" }, description: "Ids of earlier tasks this one builds on, follows up, or depends on (optional): drawn as links in the operator's task graph" },
       },
       required: ["title", "instruction", "outpostId", "harness"],
     },
@@ -156,14 +158,15 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         return {
           outposts: snap.outposts.map((o) => ({ id: o.id, name: o.name, status: o.status, platform: o.platform, home: o.home, embeddedInHq: o.embedded, harnesses: o.harnesses.filter((h) => h.available).map((h) => h.id) })),
           agents: snap.agents,
-          tasks: snap.tasks.slice(0, 20).map((t) => ({ id: t.id, title: t.title, status: t.status, outpostId: t.outpostId, harness: t.harness, lane: t.lane })),
+          tasks: snap.tasks.slice(0, 20).map((t) => ({ id: t.id, title: t.title, status: t.status, outpostId: t.outpostId, harness: t.harness, lane: t.lane, topic: t.topic })),
+          topics: [...new Set(snap.tasks.map((t) => t.topic).filter(Boolean))],
         };
       }
       case "dispatch_task": {
         const task = tasks.create({
           title: s("title")!, instruction: s("instruction")!, outpostId: s("outpostId")!,
           harness: s("harness") as Task["harness"], lane: (s("lane") as Task["lane"]) ?? "local", cwd: s("cwd"), createdBy: "garth",
-          channelId: ctx.channelId,
+          channelId: ctx.channelId, topic: s("topic"), relatedTo: input.relatedTo as string[] | undefined,
         });
         await tasks.dispatch(task);
         return { taskId: task.id, status: task.status, error: task.error };

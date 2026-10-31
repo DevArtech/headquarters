@@ -71,6 +71,8 @@ export const Task = z.object({
   updatedAt: z.number(),
   agentId: z.string().optional(),
   channelId: z.string().optional(), // G.A.R.T.H. channel that dispatched it; results are reported there
+  topic: z.string().optional(), // the cloud of related work it belongs to (named by G.A.R.T.H., else inferred)
+  relatedTo: z.array(z.string()).optional(), // earlier tasks it builds on: links in the task graph
   result: z.string().optional(),
   error: z.string().optional(),
   events: z.array(TaskEvent),
@@ -220,6 +222,56 @@ export function speakName(text: string): string {
   return text
     .replace(/\bG\s*\.\s*A\s*\.\s*R\s*\.\s*T\s*\.\s*H\b/gi, "GARTH")
     .replace(/GARTH\.(?=\s+[a-z]|['’,;:)])/g, "GARTH");
+}
+
+// ───────────────────── task topics ─────────────────────
+
+const STOP = new Set(
+  ("the and for with from that this into onto over under about after before then than when what which while where who whom why how " +
+    "are was were been being have has had having does did doing done will would could should shall may might must can cannot " +
+    "you your yours our ours they them their there here its it's not but all any each every some such only own same other more most " +
+    "very just also too out off once again further use using make made write find run see get got new now today date "
+  ).split(" "),
+);
+const stem = (w: string) => (w.length > 5 ? w.replace(/(ing|ed|es|s)$/, "") : w.length > 3 ? w.replace(/s$/, "") : w);
+const words = (text: string) => text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !STOP.has(w) && !/^\d+$/.test(w)).map(stem);
+
+/** A task's weighted terms: its title counts three times over, the start of its instruction once per mention (capped). */
+export function taskTerms(t: { title: string; instruction: string }): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const w of words(t.title)) m.set(w, (m.get(w) ?? 0) + 3);
+  for (const w of words(t.instruction.slice(0, 1500))) m.set(w, Math.min(3, (m.get(w) ?? 0) + 1));
+  return m;
+}
+
+/** Cosine similarity of two term bags, 0–1. */
+export function termSimilarity(a: Map<string, number>, b: Map<string, number>): number {
+  let dot = 0, na = 0, nb = 0;
+  for (const [w, x] of a) (na += x * x), (dot += x * (b.get(w) ?? 0));
+  for (const x of b.values()) nb += x * x;
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+}
+
+const GENERIC_DIRS = new Set(["documents", "desktop", "downloads", "home", "users", "src", "tmp", "projects", "code", "dev", "repos", "work", "~"]);
+
+/**
+ * The cloud a task belongs to when nobody named one: the topic of the most similar earlier task, else the
+ * project folder it runs in, else the first words of its title.
+ */
+export function inferTopic(t: { title: string; instruction: string; cwd?: string }, earlier: Array<Pick<Task, "title" | "instruction" | "topic">>): string {
+  const terms = taskTerms(t);
+  let best = { topic: "", score: 0 };
+  for (const e of earlier) {
+    if (!e.topic) continue;
+    const score = termSimilarity(terms, taskTerms(e));
+    if (score > best.score) best = { topic: e.topic, score };
+  }
+  if (best.score >= 0.25) return best.topic;
+  const parts = (t.cwd ?? "").split(/[\\/]+/).filter(Boolean);
+  const dir = parts.at(-1);
+  if (dir && parts.length > 3 && !GENERIC_DIRS.has(dir.toLowerCase())) return dir;
+  const head = t.title.split(/\s+/).filter((w) => !STOP.has(w.toLowerCase())).slice(0, 3).join(" ");
+  return head || "Unsorted";
 }
 
 export const newId = (prefix = "") =>

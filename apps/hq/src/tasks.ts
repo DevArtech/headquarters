@@ -1,5 +1,5 @@
 import type { Harness, Lane, Task, TaskEvent } from "@hq/protocol";
-import { newId } from "@hq/protocol";
+import { inferTopic, newId } from "@hq/protocol";
 import type { Fleet } from "./fleet.js";
 import type { World } from "./world.js";
 
@@ -14,12 +14,28 @@ export interface NewTask {
   cwd?: string;
   createdBy: "user" | "garth";
   channelId?: string;
+  topic?: string; // cloud of related work; inferred from earlier tasks when not given
+  relatedTo?: string[];
 }
 
 /** Task lifecycle: create → dispatch to an Outpost → ingest agent events → finish → notify. */
 export class Tasks {
   constructor(private world: World, private fleet: Fleet) {
     world.on("agent.event", (m: { taskId: string; agentId: string; event: TaskEvent }) => this.onEvent(m));
+    // tasks from before topics existed: sort them into clouds, oldest first, as if they had just been made
+    const all = [...world.tasks.values()].sort((a, b) => a.createdAt - b.createdAt);
+    if (all.some((t) => !t.topic)) {
+      all.forEach((t, i) => (t.topic ??= inferTopic(t, all.slice(0, i))));
+      world.changed();
+    }
+  }
+
+  /** The topic to file a new task under: an existing topic matching the name given (any case), else the name, else inferred. */
+  private topicFor(input: NewTask): string {
+    const earlier = [...this.world.tasks.values()];
+    const name = input.topic?.trim();
+    if (!name) return inferTopic(input, earlier);
+    return earlier.find((t) => t.topic?.toLowerCase() === name.toLowerCase())?.topic ?? name;
   }
 
   create(input: NewTask): Task {
@@ -35,6 +51,8 @@ export class Tasks {
       status: "queued",
       createdBy: input.createdBy,
       channelId: input.channelId,
+      topic: this.topicFor(input),
+      relatedTo: input.relatedTo?.filter((id) => this.world.tasks.has(id)),
       createdAt: now,
       updatedAt: now,
       events: [],
