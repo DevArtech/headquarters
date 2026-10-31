@@ -20,6 +20,7 @@ export interface Channel {
   sessionId?: string; // Claude Code
   codexThread?: string; // Codex
   acpSession?: string; // Antigravity
+  cursorAgent?: string; // Cursor
   transcript: GarthMessage[];
   state: GarthState;
 }

@@ -38,9 +38,10 @@ It appears on the graph within a second. Put HQ on a tailnet or VPN rather than 
 
 ## G.A.R.T.H.
 
-- **Brain**: a persistent agent-harness session on the HQ machine, working in this repo. Four brains, chosen per channel:
+- **Brain**: a persistent agent-harness session on the HQ machine, working in this repo. Five brains, chosen per channel:
   - **Claude Code** (`apps/hq/src/garth-cc.ts`): `claude -p` in stream-json mode.
   - **Codex** (`apps/hq/src/garth-codex.ts`): `codex app-server` over JSON-RPC (the protocol T3 Code uses). Runs with approvals off in Codex's `workspace-write` sandbox (network on); your own Codex MCP servers and plugins are left out.
+  - **Cursor** (`apps/hq/src/garth-cursor.ts`): a local Cursor agent through Cursor's official [`@cursor/sdk`](https://cursor.com/docs/api/sdk/typescript), as T3 Code does, so any model on your Cursor plan (Composer, Claude, GPT, Gemini, Grok). The SDK runs in its own worker process (`apps/hq/bin/cursor-worker.mjs`) so it can't take HQ down. Sign in once with `Cursor.auth.login()` from `@cursor/sdk` (a browser sign-in that saves a 90-day key to `~/.cursor/sdk/auth.json`), or set `CURSOR_API_KEY`; needs a paid Cursor plan. Its system-prompt override needs per-account enablement, so the persona goes with the first message of each new Cursor agent.
   - **Antigravity** (`apps/hq/src/garth-acp.ts`): Google's Antigravity agent over ACP (Agent Client Protocol), with Gemini models. It's a separate install from the Antigravity editor: unzip `agy-acp-server-<version>-darwin-arm64.zip` from Google (`https://dl.google.com/agy-extensions/releases/macos/`, the build the ACP Registry lists) into `~/.local/share/antigravity-acp/<version>/`, then sign in once (run the agent and call ACP `authenticate` with `oauth-personal`, or use a Gemini API key). Its sign-in and settings live in a private `GEMINI_HOME` (`~/.local/share/antigravity-acp/profile`). It only shows as available once signed in. Tool permission requests are granted, as for the other harnesses.
   - **Claude API** (`ANTHROPIC_API_KEY`): no repo access; the fallback when no harness is installed.
 
@@ -55,6 +56,7 @@ It appears on the graph within a second. Put HQ on a tailnet or VPN rather than 
   - `apps/web` changes hot-reload without a restart.
 - Voice settings: `GARTH_VOICE` (default `am_michael`; most natural overall: `af_heart`, `af_bella`), `GARTH_VOICE_SPEED` (default `1.05`). You can also just ask G.A.R.T.H. ("switch to a British voice", "talk a little faster"); it changes live via its `set_voice` tool and the choice is saved in `data/hq.json`, overriding `.env`.
 - Claude Code settings: `GARTH_ALLOWED_TOOLS` (default `mcp__hq Bash Read Edit Write Glob Grep WebSearch WebFetch`), `GARTH_PERMISSION_MODE` (default `acceptEdits`), `GARTH_CC_MODEL`, `GARTH_CLAUDE_BIN`.
+- Cursor settings: `GARTH_CURSOR_MODEL` (default `default`, Cursor's Auto; e.g. `composer-2.5`, `claude-opus-5-5`; an unavailable id fails the turn with the list of available ones).
 - Antigravity settings: `GARTH_ANTIGRAVITY_MODEL` (default: the agent's, Gemini 3.8 Flash; e.g. `gemini-4-argon-medium`; an unavailable id fails the turn with the list of available ones), `GARTH_ANTIGRAVITY_HOME`, `GARTH_ANTIGRAVITY_BIN`.
 - Codex settings: `GARTH_CODEX_MODEL` (default: your Codex config's), `GARTH_CODEX_EFFORT` (default `medium`, quick enough for voice), `GARTH_CODEX_SANDBOX` (`read-only`, `workspace-write` (default) or `danger-full-access`), `GARTH_CODEX_BIN`, `GARTH_CODEX_ARGS`.
 

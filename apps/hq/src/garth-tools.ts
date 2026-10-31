@@ -80,7 +80,7 @@ export const TOOLS: Tool[] = [
   {
     name: "set_brain",
     description:
-      "Switch the agent harness you think with in this channel, when the operator asks (e.g. \"use Codex\", \"switch back to Claude\", \"try a different model\"). Brains: claude-code (Claude Code), codex (OpenAI Codex), antigravity (Google Antigravity, Gemini models), api (Claude API, no repo access). Your reply now still comes from the current harness; the new one takes over from the operator's next message with a recap of this conversation, and is remembered for this channel only (the brain new channels start on is a setting: update_settings). Say briefly that you've switched.",
+      "Switch the agent harness you think with in this channel, when the operator asks (e.g. \"use Codex\", \"switch back to Claude\", \"try a different model\"). Brains: claude-code (Claude Code), codex (OpenAI Codex), cursor (Cursor, many models incl. Composer, Claude, GPT, Gemini), antigravity (Google Antigravity, Gemini models), api (Claude API, no repo access). Your reply now still comes from the current harness; the new one takes over from the operator's next message with a recap of this conversation, and is remembered for this channel only (the brain new channels start on is a setting: update_settings). Say briefly that you've switched.",
     input_schema: {
       type: "object",
       properties: {

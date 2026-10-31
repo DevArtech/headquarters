@@ -194,6 +194,7 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
     const brainShape: Record<GarthBrainKind, THREE.BufferGeometry> = {
       "claude-code": new THREE.IcosahedronGeometry(0.98, 1),
       codex: new THREE.OctahedronGeometry(1.16, 0),
+      cursor: new THREE.BoxGeometry(1.3, 1.3, 1.3),
       antigravity: new THREE.DodecahedronGeometry(1.06, 0),
       api: new THREE.TetrahedronGeometry(1.24, 0),
     };

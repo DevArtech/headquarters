@@ -5,6 +5,7 @@ import { BRAIN_NAME, GarthBrainKind, type GarthMessage, type Task } from "@hq/pr
 import { which } from "@hq/outpost";
 import { AcpBrain, antigravityAgent, antigravitySignedIn, sweepAgentTemp } from "./garth-acp.js";
 import { ClaudeCodeBrain, type Sink } from "./garth-cc.js";
+import { CursorBrain, cursorSignedIn } from "./garth-cursor.js";
 import { CodexBrain } from "./garth-codex.js";
 import { TOOLS, createToolRunner, type ToolRunner } from "./garth-tools.js";
 import type { Fleet } from "./fleet.js";
@@ -128,7 +129,7 @@ export class Garth {
     return [...this.runtimes.values()].some((r) => r.busy);
   }
 
-  /** Which brains are installed here, preferred first: GARTH_BRAIN, then Claude Code, Codex, Antigravity, the API. */
+  /** Which brains are installed here, preferred first: GARTH_BRAIN, then Claude Code, Codex, Cursor, Antigravity, the API. */
   private async init() {
     const env = process.env;
     const antigravity = antigravityAgent();
@@ -136,6 +137,7 @@ export class Garth {
     const has = {
       "claude-code": !!(await which(env.GARTH_CLAUDE_BIN ?? "claude")),
       codex: !!(await which(env.GARTH_CODEX_BIN ?? "codex")),
+      cursor: cursorSignedIn(),
       antigravity: !!antigravity && antigravitySignedIn(antigravity),
       api: !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
     };
@@ -196,20 +198,31 @@ export class Garth {
       channelId: channel.id,
     };
     const saved = () => this.world.changed();
-    const brain: Brain =
-      kind === "claude-code"
-        ? new ClaudeCodeBrain({ ...harness, sessionId: channel.sessionId, onSession: (id) => ((channel.sessionId = id), saved()) })
-        : kind === "codex"
-          ? new CodexBrain({ ...harness, threadId: channel.codexThread, onThread: (id) => ((channel.codexThread = id), saved()) })
-          : kind === "antigravity"
-            ? new AcpBrain({
-                ...harness,
-                agent: antigravityAgent()!,
-                model: model ?? process.env.GARTH_ANTIGRAVITY_MODEL,
-                sessionId: channel.acpSession,
-                onSession: (id) => ((channel.acpSession = id), saved()),
-              })
-            : new ApiBrain(this.run, channel.id, model);
+    const brain = ((): Brain => {
+      switch (kind) {
+        case "claude-code":
+          return new ClaudeCodeBrain({ ...harness, sessionId: channel.sessionId, onSession: (id) => ((channel.sessionId = id), saved()) });
+        case "codex":
+          return new CodexBrain({ ...harness, threadId: channel.codexThread, onThread: (id) => ((channel.codexThread = id), saved()) });
+        case "cursor":
+          return new CursorBrain({
+            ...harness,
+            worker: path.join(this.opts.repoRoot, "apps/hq/bin/cursor-worker.mjs"),
+            agentId: channel.cursorAgent,
+            onAgent: (id) => ((channel.cursorAgent = id), saved()),
+          });
+        case "antigravity":
+          return new AcpBrain({
+            ...harness,
+            agent: antigravityAgent()!,
+            model: model ?? process.env.GARTH_ANTIGRAVITY_MODEL,
+            sessionId: channel.acpSession,
+            onSession: (id) => ((channel.acpSession = id), saved()),
+          });
+        case "api":
+          return new ApiBrain(this.run, channel.id, model);
+      }
+    })();
     rt = { brain, busy: false };
     this.runtimes.set(channel.id, rt);
     return rt;
