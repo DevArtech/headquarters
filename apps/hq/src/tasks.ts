@@ -147,6 +147,23 @@ export class Tasks {
     this.world.changed();
   }
 
+  /**
+   * Run a task again from the start, as the same task: stop its agent if it is still going, clear the
+   * last result or error, and hand the instruction (or a revised one) to a fresh agent on the same
+   * outpost and harness. Earlier events are kept, with a marker where the new run begins.
+   */
+  async restart(taskId: string, instruction?: string): Promise<Task> {
+    const task = this.must(taskId);
+    if (task.agentId) await this.fleet.request(task.outpostId, "agent.cancel", { agentId: task.agentId }).catch(() => {});
+    if (instruction?.trim()) task.instruction = instruction.trim();
+    delete task.agentId, delete task.result, delete task.error;
+    task.status = "queued";
+    task.events.push({ ts: Date.now(), type: "status", payload: "restarted" });
+    task.updatedAt = Date.now();
+    this.world.changed();
+    return this.dispatch(task);
+  }
+
   async send(taskId: string, text: string) {
     const task = this.must(taskId);
     if (!task.agentId) throw new Error("task has no agent");
@@ -156,9 +173,10 @@ export class Tasks {
     await this.fleet.request(task.outpostId, "agent.send", { agentId: task.agentId, text });
   }
 
-  private onEvent({ taskId, event }: { taskId: string; agentId: string; event: TaskEvent }) {
+  private onEvent({ taskId, agentId, event }: { taskId: string; agentId: string; event: TaskEvent }) {
     const task = this.world.tasks.get(taskId);
-    if (!task) return;
+    // a restarted task's previous agent can still report as it winds down; only its current agent counts
+    if (!task || (task.agentId && agentId !== task.agentId)) return;
     task.events.push(event);
     if (task.events.length > MAX_EVENTS) task.events.splice(0, task.events.length - MAX_EVENTS);
     task.updatedAt = event.ts;

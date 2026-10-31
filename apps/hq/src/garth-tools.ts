@@ -35,6 +35,16 @@ export const TOOLS: Tool[] = [
   },
   { name: "task_status", description: "Get a task's status, last events and result.", input_schema: { type: "object", properties: { taskId: str("Task id") }, required: ["taskId"] } },
   { name: "cancel_task", description: "Cancel a running task.", input_schema: { type: "object", properties: { taskId: str("Task id") }, required: ["taskId"] } },
+  {
+    name: "restart_task",
+    description:
+      "Run a task again from the start as the same task (same id and place in the task graph), e.g. when it failed for a passing reason, got stuck, or the operator asks to rerun it. Stops its agent if still running, clears its result or error, and starts a fresh agent on the same outpost and harness, optionally with a revised instruction. To try something different on another outpost or harness, dispatch_task with parentId instead.",
+    input_schema: {
+      type: "object",
+      properties: { taskId: str("Task id"), instruction: str("Revised, complete instruction (optional; omit to rerun as is)") },
+      required: ["taskId"],
+    },
+  },
   { name: "send_to_task", description: "Send a follow-up message to a task's agent (e.g. an answer it was waiting for).", input_schema: { type: "object", properties: { taskId: str("Task id"), text: str("Message") }, required: ["taskId", "text"] } },
   {
     name: "outpost_fs",
@@ -186,6 +196,10 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
       case "cancel_task":
         await tasks.cancel(s("taskId")!);
         return "cancelled";
+      case "restart_task": {
+        const task = await tasks.restart(s("taskId")!, s("instruction"));
+        return { taskId: task.id, status: task.status, error: task.error };
+      }
       case "send_to_task":
         await tasks.send(s("taskId")!, s("text")!);
         return "sent";
