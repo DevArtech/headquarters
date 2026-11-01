@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { GarthBrainKind, type Task } from "@hq/protocol";
+import { GarthBrainKind, Surface, newId, type Task } from "@hq/protocol";
 import type { Fleet } from "./fleet.js";
 import type { Tasks } from "./tasks.js";
 import type { World } from "./world.js";
@@ -145,6 +145,51 @@ export const TOOLS: Tool[] = [
       type: "object",
       properties: { voice: str("Voice id, e.g. bm_george"), speed: { type: "number", description: "Speaking rate, 0.5 to 2 (1 is normal; currently ~1.05)" } },
     },
+  },
+  {
+    name: "show_ui",
+    description:
+      "Put a panel on the operator's screen, beside the task graph, for whatever is better seen than heard: figures, comparisons, tables, charts, plans and progress, code, a task's results in detail, a diagram. Build it from blocks, which the UI draws in its own style. Speak a sentence pointing to it (\"I've put the breakdown on screen.\") rather than reading it out. Pass the id of a panel that's already up to update it in place (e.g. progress as work goes). Up to 4 panels stay up per channel; a fifth closes the oldest. The operator can close them; close_ui takes them down. Returns the panel id.",
+    input_schema: {
+      type: "object",
+      properties: {
+        title: str("Panel title, a few words"),
+        id: str("Id of a panel already on screen to update in place (optional; omit for a new panel)"),
+        blocks: {
+          type: "array",
+          description:
+            "The panel's content, top to bottom (1 to 40 blocks). Each block is an object with a type and that type's fields:\n" +
+            "- heading {text}\n" +
+            "- text {text}: a paragraph; **bold** and `code` work, newlines are kept\n" +
+            "- callout {tone, title?, text}: a highlighted note\n" +
+            "- stats {items: [{label, value, hint?, tone?}]}: 1 to 8 headline figures in a row\n" +
+            "- kv {items: [{key, value}]}: label/value rows\n" +
+            "- list {items: [string], ordered?}\n" +
+            "- steps {items: [{title, detail?, status?: done|active|pending|failed}]}: a plan, checklist or timeline\n" +
+            "- table {columns: [string], rows: [[string|number|boolean|null]]}: up to 12 columns, 200 rows\n" +
+            "- chart {kind: bar|line, labels: [string], series: [{name, values: [number|null]}], title?, unit?}: 1 to 4 series, one value per label, one scale\n" +
+            "- progress {label, value, max? (default 100), tone?}\n" +
+            "- code {code, language?}\n" +
+            "- task {taskId}: a live card for a task (status updates by itself; click opens it)\n" +
+            "- actions {items: [{label, say}]}: up to 5 buttons; clicking one sends its say text to you from the operator, as if they had said it\n" +
+            "- html {html, height?}: your own HTML/SVG/CSS/JS for what the other blocks can't draw (a diagram, an interactive explainer). Runs in a sandboxed iframe with no network (no external scripts, fonts or images; inline everything, data: URIs ok). Dark background; CSS variables --text, --muted, --line, --cyan, --teal, --amber, --red, --violet, --mono, --display are set. Sized to its content up to 800px unless height is given.\n" +
+            "tone is one of neutral, info, good, warn, bad.",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["heading", "text", "callout", "stats", "kv", "list", "steps", "table", "chart", "progress", "code", "task", "actions", "html"] },
+            },
+            required: ["type"],
+          },
+        },
+      },
+      required: ["title", "blocks"],
+    },
+  },
+  {
+    name: "close_ui",
+    description: "Take a panel you put on screen with show_ui down when it's no longer relevant (or all of this channel's panels, with no id).",
+    input_schema: { type: "object", properties: { id: str("Panel id (omit to close all in this channel)") } },
   },
   {
     name: "notify_user",
@@ -293,6 +338,22 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         const patch: SettingsPatch = {};
         for (const k of ["brain", "model", "startupChannel", "voice", "voiceSpeed", "voiceOn"] as const) if (k in input) (patch as Record<string, unknown>)[k] = input[k];
         return { settings: await updateSettings(world, patch) };
+      }
+      case "show_ui": {
+        const c = world.channel(ctx.channelId);
+        const id = s("id") || newId("ui_");
+        const prev = c.surfaces?.find((x) => x.id === id);
+        if (s("id") && !prev) throw new Error(`no panel ${id} is on screen; omit id to show a new one`);
+        const now = Date.now();
+        const parsed = Surface.safeParse({ id, title: String(input.title ?? "").trim(), blocks: input.blocks, createdAt: prev?.createdAt ?? now, updatedAt: now });
+        if (!parsed.success) throw new Error("invalid panel: " + parsed.error.issues.slice(0, 6).map((i) => `${i.path.join(".") || "panel"}: ${i.message}`).join("; "));
+        for (const b of parsed.data.blocks) if (b.type === "task" && !world.tasks.has(b.taskId)) throw new Error(`no such task ${b.taskId}`);
+        const open = world.showSurface(c.id, parsed.data);
+        return { id, onScreen: open.map((x) => ({ id: x.id, title: x.title })) };
+      }
+      case "close_ui": {
+        const n = world.closeSurface(ctx.channelId, s("id"));
+        return n ? `closed ${n}` : "nothing to close";
       }
       case "notify_user":
         world.notify({ level: (s("level") as "info") ?? "info", title: s("title")!, body: s("body"), taskId: s("taskId"), channelId: ctx.channelId });

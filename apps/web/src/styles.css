@@ -368,10 +368,106 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .form input:focus, .form textarea:focus, .form select:focus { border-color: var(--line-strong); }
 .form textarea { min-height: 70px; resize: vertical; font-family: var(--display); }
 
+/* ───────── G.A.R.T.H.'s panels (show_ui), left of the graph ───────── */
+.surfaces {
+  position: absolute; top: 64px; left: 14px; bottom: 96px; width: min(400px, calc(100vw - 28px)); z-index: 22;
+  display: flex; flex-direction: column; gap: 10px; overflow-y: auto; overscroll-behavior: contain; pointer-events: none;
+  scrollbar-width: none;
+}
+.surfaces::-webkit-scrollbar { display: none; }
+.surface {
+  flex: none; pointer-events: auto; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line);
+  clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
+  animation: slide-in 0.22s ease-out;
+}
+@keyframes slide-in { from { opacity: 0; transform: translateX(-16px); } }
+.surface header { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+.surface.folded header { border-bottom: 0; }
+.surface-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 10px 14px 9px; background: none; border: 0; cursor: pointer; text-align: left; }
+.surface-tag { font: 9px var(--mono); letter-spacing: 0.26em; text-transform: uppercase; color: var(--cyan); }
+.surface-name { font: 600 15px var(--display); letter-spacing: 0.02em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.surface-close { flex: none; width: 36px; align-self: stretch; background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; }
+.surface-close:hover { color: var(--text); }
+.surface-body { padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.5; }
+.surface-body code { font: 11.5px var(--mono); padding: 0 4px; background: rgba(79, 209, 255, 0.08); color: var(--cyan); }
+.surface-body .row { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font: 10px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; }
+.surface-body .row b { color: var(--text); font-weight: 400; letter-spacing: 0.02em; text-transform: none; text-align: right; word-break: break-word; }
+.ui-h { margin: 4px 0 -4px; font: 600 10px var(--mono); letter-spacing: 0.22em; text-transform: uppercase; color: var(--cyan); }
+.ui-text { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.ui-callout { padding: 9px 12px; border-left: 2px solid var(--cyan); background: rgba(79, 209, 255, 0.06); display: flex; flex-direction: column; gap: 3px; white-space: pre-wrap; }
+.ui-callout.good { border-left-color: var(--teal); background: rgba(46, 230, 197, 0.06); }
+.ui-callout.warn { border-left-color: var(--amber); background: rgba(255, 181, 71, 0.07); }
+.ui-callout.bad { border-left-color: var(--red); background: rgba(255, 92, 122, 0.07); }
+.ui-callout.neutral { border-left-color: var(--muted); background: rgba(255, 255, 255, 0.03); }
+.ui-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
+.ui-stat { padding: 9px 11px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ui-stat .k { font: 9px var(--mono); letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); }
+.ui-stat b { font: 600 20px var(--display); letter-spacing: 0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-stat .hint { font-size: 11px; color: var(--muted); }
+.ui-stat.good { border-top: 2px solid var(--teal); }
+.ui-stat.warn { border-top: 2px solid var(--amber); }
+.ui-stat.bad { border-top: 2px solid var(--red); }
+.ui-stat.info { border-top: 2px solid var(--cyan); }
+.ui-kv { display: flex; flex-direction: column; gap: 6px; }
+.ui-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.ui-list li::marker { color: var(--cyan); }
+.ui-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.ui-steps li { position: relative; display: grid; grid-template-columns: 18px 1fr; gap: 8px; padding-bottom: 10px; }
+.ui-steps li:not(:last-child)::before { content: ""; position: absolute; left: 4.5px; top: 14px; bottom: 0; width: 1px; background: var(--line-strong); }
+.ui-steps li > i { margin-top: 5px; width: 10px; height: 10px; border: 1.5px solid var(--muted); border-radius: 50%; }
+.ui-steps li.done > i { background: var(--cyan); border-color: var(--cyan); }
+.ui-steps li.active > i { border-color: var(--teal); box-shadow: 0 0 8px var(--teal); animation: blink 1.1s infinite; }
+.ui-steps li.failed > i { background: var(--red); border-color: var(--red); }
+.ui-steps li > div { display: flex; flex-direction: column; gap: 1px; }
+.ui-steps li.pending b { color: var(--muted); font-weight: 600; }
+.ui-steps li span { color: var(--muted); font-size: 12px; }
+.ui-table { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--line); }
+.ui-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ui-table th { position: sticky; top: 0; background: #08111e; text-align: left; font: 9px var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); font-weight: 400; }
+.ui-table th, .ui-table td { padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ui-table tr:last-child td { border-bottom: 0; }
+.ui-table td.num { text-align: right; font-family: var(--mono); font-size: 11px; }
+.ui-table tbody tr:hover { background: rgba(79, 209, 255, 0.05); }
+.ui-chart { position: relative; margin: 0; }
+.ui-chart figcaption { font: 600 12px var(--display); margin-bottom: 4px; }
+.ui-chart .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 4px; font: 10px var(--mono); color: var(--muted); }
+.ui-chart .legend span, .ui-chart .tip span { display: inline-flex; align-items: center; gap: 5px; }
+.ui-chart .legend i, .ui-chart .tip i { width: 8px; height: 8px; border-radius: 2px; }
+.ui-chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.ui-chart .grid { stroke: rgba(111, 131, 158, 0.18); stroke-width: 1; }
+.ui-chart .tick { fill: var(--muted); font: 9px var(--mono); }
+.ui-chart .hover-band { fill: rgba(79, 209, 255, 0.06); }
+.ui-chart .ring { stroke: #060c16; stroke-width: 2; }
+.ui-chart .tip {
+  position: absolute; top: 18px; transform: translateX(-50%); pointer-events: none; z-index: 1;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px 9px; white-space: nowrap;
+  background: rgba(6, 12, 22, 0.96); border: 1px solid var(--line-strong); font: 11px var(--mono);
+}
+.ui-progress { display: flex; flex-direction: column; gap: 6px; }
+.ui-progress .track { height: 3px; background: rgba(255, 255, 255, 0.07); }
+.ui-progress .track i { display: block; height: 100%; background: linear-gradient(90deg, var(--teal), var(--cyan)); box-shadow: 0 0 6px var(--teal); transition: width 0.4s ease; }
+.ui-progress.warn .track i { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+.ui-progress.bad .track i { background: var(--red); box-shadow: 0 0 6px var(--red); }
+.ui-code { margin: 0; padding: 9px 11px; max-height: 320px; overflow: auto; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line); font: 11px/1.55 var(--mono); white-space: pre; tab-size: 2; }
+.ui-task {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 11px; cursor: pointer; text-align: left;
+  background: rgba(0, 0, 0, 0.25); border: 1px solid var(--line); border-left: 2px solid var(--cyan); font: 12px var(--display);
+}
+.ui-task:hover { border-color: var(--line-strong); }
+.ui-task.running { border-left-color: var(--teal); }
+.ui-task.needs_input { border-left-color: var(--amber); }
+.ui-task.failed, .ui-task.cancelled { border-left-color: var(--red); }
+.ui-task .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ui-task .state { font: 9px var(--mono); letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); }
+.ui-task.gone { cursor: default; color: var(--muted); }
+.ui-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ui-actions .btn.sent { opacity: 1; background: rgba(79, 209, 255, 0.25); }
+.ui-frame { display: block; width: 100%; border: 0; background: transparent; }
+
 /* ───────── Firefox: backdrop-filter re-blurs every frame over the animated graph.
    Swap the blur for an equivalent denser tint; the panels look the same on the dark stage. ───────── */
 @supports (-moz-appearance: none) {
-  .bar, .sheet, .drawer { backdrop-filter: none; background: rgba(6, 12, 22, 0.93); }
+  .bar, .sheet, .drawer, .surface { backdrop-filter: none; background: rgba(6, 12, 22, 0.93); }
   .decision { backdrop-filter: none; background: linear-gradient(180deg, rgba(40, 32, 20, 0.96), rgba(6, 12, 22, 0.96)); }
 }
 

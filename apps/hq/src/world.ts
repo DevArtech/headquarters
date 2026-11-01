@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notification, Outpost, Settings, Snapshot, Task } from "@hq/protocol";
+import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notification, Outpost, Settings, Snapshot, Surface, Task } from "@hq/protocol";
 import { newId } from "@hq/protocol";
 
 export interface BrainChoice {
@@ -22,11 +22,13 @@ export interface Channel {
   acpSession?: string; // Antigravity
   cursorAgent?: string; // Cursor
   transcript: GarthMessage[];
+  surfaces?: Surface[]; // panels G.A.R.T.H. has on screen here (show_ui), newest first
   state: GarthState;
 }
 
 const MAX_TRANSCRIPT = 2000; // kept per channel (searchable); the UI receives the most recent slice
 const UI_TRANSCRIPT = 150;
+const MAX_SURFACES = 4; // open panels per channel; showing another closes the oldest
 export const DEFAULT_CHANNEL = "general";
 
 interface Persisted {
@@ -137,7 +139,7 @@ export class World extends EventEmitter {
         state: this.garthState(),
         channels: [...this.channels.values()]
           .sort((a, b) => b.updatedAt - a.updatedAt)
-          .map((c) => ({ id: c.id, name: c.name, state: c.state, ...this.brainView(c), updatedAt: c.updatedAt, transcript: c.transcript.slice(-UI_TRANSCRIPT) })),
+          .map((c) => ({ id: c.id, name: c.name, state: c.state, ...this.brainView(c), updatedAt: c.updatedAt, transcript: c.transcript.slice(-UI_TRANSCRIPT), surfaces: c.surfaces ?? [] })),
         brains: this.brains,
         ...(this.speaker ? { speaker: this.speaker } : {}),
       },
@@ -194,6 +196,25 @@ export class World extends EventEmitter {
     if (c.transcript.length > MAX_TRANSCRIPT) c.transcript.splice(0, c.transcript.length - MAX_TRANSCRIPT);
     c.updatedAt = Date.now();
     this.changed();
+  }
+
+  /** Put a panel on screen in a channel, or update the one with the same id where it stands. Returns what is open now. */
+  showSurface(channelId: string, surface: Surface): Surface[] {
+    const c = this.channel(channelId);
+    const open = c.surfaces ?? [];
+    const at = open.findIndex((x) => x.id === surface.id);
+    c.surfaces = at >= 0 ? open.map((x, i) => (i === at ? { ...surface, createdAt: x.createdAt } : x)) : [surface, ...open].slice(0, MAX_SURFACES);
+    this.changed();
+    return c.surfaces;
+  }
+
+  /** Take a panel off screen (or all of a channel's panels). Returns how many closed. */
+  closeSurface(channelId: string, id?: string): number {
+    const c = this.channel(channelId);
+    const before = c.surfaces?.length ?? 0;
+    c.surfaces = id ? (c.surfaces ?? []).filter((x) => x.id !== id) : [];
+    if (c.surfaces.length !== before) this.changed();
+    return before - c.surfaces.length;
   }
 
   setChannelState(channelId: string, s: GarthState) {

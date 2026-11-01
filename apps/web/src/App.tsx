@@ -1,6 +1,7 @@
 import { Command } from "./components/Command";
 import { Inspector } from "./components/Inspector";
 import { SettingsPanel } from "./components/Settings";
+import { Surfaces } from "./components/Surfaces";
 import { useEffect, useState } from "react";
 import { Graph } from "./graph/Graph";
 import { useStore } from "./store";
@@ -45,6 +46,7 @@ export function App() {
         </svg>
       </button>
       )}
+      <Surfaces />
       <Command />
       {showSettings && (
         <aside className="drawer">

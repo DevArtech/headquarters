@@ -124,6 +124,53 @@ export interface Settings {
   voiceOn: boolean; // whether speech starts on when the page loads
 }
 
+// ───────────────────── generative UI ─────────────────────
+
+/**
+ * Panels G.A.R.T.H. puts on the operator's screen (show_ui), built from a fixed catalog of blocks that the
+ * UI renders in its own style: the declarative kind of generative UI (as in A2UI). `html` is the open-ended
+ * escape hatch for what the catalog can't draw; it runs in a sandboxed iframe with no network.
+ */
+const Tone = z.enum(["neutral", "info", "good", "warn", "bad"]);
+const short = z.string().max(200);
+const Cell = z.union([z.string().max(2000), z.number(), z.boolean(), z.null()]);
+export const UiBlock = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("heading"), text: short }),
+  z.object({ type: z.literal("text"), text: z.string().max(8000) }),
+  z.object({ type: z.literal("callout"), tone: Tone.default("info"), title: short.optional(), text: z.string().max(4000) }),
+  z.object({ type: z.literal("stats"), items: z.array(z.object({ label: short, value: z.union([short, z.number()]), hint: short.optional(), tone: Tone.optional() })).min(1).max(8) }),
+  z.object({ type: z.literal("kv"), items: z.array(z.object({ key: short, value: z.union([z.string().max(2000), z.number()]) })).min(1).max(40) }),
+  z.object({ type: z.literal("list"), items: z.array(z.string().max(2000)).min(1).max(60), ordered: z.boolean().optional() }),
+  z.object({
+    type: z.literal("steps"),
+    items: z.array(z.object({ title: short, detail: z.string().max(1000).optional(), status: z.enum(["done", "active", "pending", "failed"]).optional() })).min(1).max(30),
+  }),
+  z.object({ type: z.literal("table"), columns: z.array(short).min(1).max(12), rows: z.array(z.array(Cell).max(12)).max(200) }),
+  z.object({
+    type: z.literal("chart"),
+    kind: z.enum(["bar", "line"]),
+    title: short.optional(),
+    labels: z.array(z.string().max(60)).min(1).max(60),
+    series: z.array(z.object({ name: z.string().max(60), values: z.array(z.number().nullable()) })).min(1).max(4),
+    unit: z.string().max(12).optional(),
+  }),
+  z.object({ type: z.literal("progress"), label: short, value: z.number(), max: z.number().positive().default(100), tone: Tone.optional() }),
+  z.object({ type: z.literal("code"), code: z.string().max(20000), language: z.string().max(20).optional() }),
+  z.object({ type: z.literal("task"), taskId: z.string() }),
+  z.object({ type: z.literal("actions"), items: z.array(z.object({ label: z.string().max(40), say: z.string().max(1000) })).min(1).max(5) }),
+  z.object({ type: z.literal("html"), html: z.string().max(60000), height: z.number().min(40).max(800).optional() }),
+]);
+export type UiBlock = z.infer<typeof UiBlock>;
+
+export const Surface = z.object({
+  id: z.string(),
+  title: z.string().max(80),
+  blocks: z.array(UiBlock).min(1).max(40),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Surface = z.infer<typeof Surface>;
+
 /** A G.A.R.T.H. channel: its own conversation (and harness session). */
 export interface ChannelView {
   id: string;
@@ -133,6 +180,7 @@ export interface ChannelView {
   model?: string; // unset = the harness default
   updatedAt: number;
   transcript: GarthMessage[]; // most recent messages
+  surfaces: Surface[]; // panels G.A.R.T.H. has on screen in this channel, newest first
 }
 
 /** Full world snapshot pushed to the UI on every change. */

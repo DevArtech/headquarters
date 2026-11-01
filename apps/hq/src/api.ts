@@ -57,6 +57,8 @@ export function startApi({ world, fleet, tasks, garth, port, token, webDist }: A
     const { kind, model } = await c.req.json<{ kind: GarthBrainKind; model?: string }>();
     return json(c, () => garth.setBrain(c.req.param("id"), kind, model));
   });
+  // the operator closed one of G.A.R.T.H.'s panels
+  app.delete("/api/channels/:id/surfaces/:surface", (c) => json(c, () => void world.closeSurface(c.req.param("id"), c.req.param("surface"))));
   app.delete("/api/channels/:id", (c) =>
     json(c, () => {
       world.deleteChannel(c.req.param("id"));
