@@ -235,7 +235,8 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .chan-chip > span:first-of-type { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .chan-chip:hover, .chan-chip.on { border-color: var(--line-strong); box-shadow: var(--glow); }
 .chan-chip .caret { color: var(--muted); font-size: 9px; }
-/* the mic hangs off the bar's left end, level with it; on narrow screens the command line shifts over to make room */
+/* the mic hangs off the bar's left end, level with it; on narrow screens it moves inside the command column, so
+   the caption and sheets above centre on mic and bar together */
 .mic {
   --level: 0; position: absolute; right: calc(100% + 12px); bottom: 0; width: 46px; height: 46px; display: grid; place-items: center;
   background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 50%; color: var(--cyan); cursor: pointer;
@@ -246,7 +247,8 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .mic.listening { border-color: var(--cyan); box-shadow: 0 0 0 calc(1px + var(--level) * 7px) rgba(79, 209, 255, calc(0.2 + var(--level) * 0.5)), 0 0 18px rgba(79, 209, 255, 0.45); transition: box-shadow 0.06s linear; }
 .mic.transcribing { color: var(--cyan); border-color: var(--line-strong); animation: blink 0.8s infinite; }
 @media (max-width: 760px) {
-  .command.has-mic { width: calc(100vw - 32px - 58px); transform: translateX(calc(-50% + 29px)); }
+  .command.has-mic .mic { right: auto; left: 0; }
+  .command.has-mic .bar { margin-left: 58px; }
 }
 .gear {
   position: absolute; top: 10px; right: 14px; z-index: 26; width: 34px; height: 34px; display: grid; place-items: center;
