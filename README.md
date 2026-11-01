@@ -14,7 +14,7 @@ pnpm install
 pnpm dev                 # supervised HQ on :4800 (with embedded local Outpost) + Vite UI on :5180
 ```
 
-Open http://localhost:5180. Production-style: `pnpm build && pnpm hq` serves the built UI from :4800.
+Open http://localhost:5180. From a phone or another device, open `http://<hq-host>:4800` (a LAN or tailnet name): while the dev UI is running HQ serves it through that port, hot reload included, so every device sees the live UI rather than an old build. Production-style: `pnpm build && pnpm hq` serves the built UI from :4800.
 
 ## Add another device
 

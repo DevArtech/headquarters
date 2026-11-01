@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { GarthBrainKind, HqToUi } from "@hq/protocol";
@@ -11,6 +12,20 @@ import type { Fleet } from "./fleet.js";
 import type { Garth } from "./garth.js";
 import type { Tasks } from "./tasks.js";
 import type { World } from "./world.js";
+
+/**
+ * The Vite dev server `pnpm dev` runs alongside HQ: while it's up, HQ serves the UI from it, so every device
+ * (by LAN or tailnet name, on HQ's one port) gets the live UI and its hot reload, never a stale build.
+ */
+const DEV_UI_PORT = Number(process.env.HQ_DEV_UI_PORT ?? 5180);
+let devUi: { up: boolean; at: number } = { up: false, at: 0 };
+async function devUiUp() {
+  if (Date.now() - devUi.at > 5_000) {
+    const up = await fetch(`http://127.0.0.1:${DEV_UI_PORT}/@vite/client`, { signal: AbortSignal.timeout(300) }).then((r) => r.ok, () => false);
+    devUi = { up, at: Date.now() };
+  }
+  return devUi.up;
+}
 
 export interface ApiDeps { world: World; fleet: Fleet; tasks: Tasks; garth: Garth; port: number; token: string; webDist: string }
 
@@ -143,6 +158,19 @@ export function startApi({ world, fleet, tasks, garth, port, token, webDist }: A
     return json(c, () => fleet.request(c.req.param("id"), "exec", { cmd, cwd, timeoutMs: 60_000 }, 65_000));
   });
 
+  app.get("*", async (c, next) => {
+    const url = new URL(c.req.url);
+    if (url.pathname.startsWith("/api/") || !(await devUiUp())) return next();
+    const headers = new Headers(c.req.raw.headers);
+    headers.delete("host"); // Vite only answers to its own host names
+    const r = await fetch(`http://127.0.0.1:${DEV_UI_PORT}${url.pathname}${url.search}`, { headers }).catch(() => null);
+    if (!r) return next();
+    const out = new Headers(r.headers);
+    out.delete("content-encoding"); // fetch has already decoded the body
+    out.delete("content-length");
+    return new Response(r.body, { status: r.status, headers: out });
+  });
+
   if (fs.existsSync(webDist)) {
     const root = path.relative(process.cwd(), webDist);
     app.use("/*", serveStatic({ root }));
@@ -173,6 +201,20 @@ export function startApi({ world, fleet, tasks, garth, port, token, webDist }: A
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => fleet.attach(ws));
+    } else if (devUi.up) {
+      // the dev UI's hot-reload socket: pass it through to Vite untouched, bar the host
+      const vite = net.connect(DEV_UI_PORT, "127.0.0.1", () => {
+        const lines = [`${req.method} ${req.url} HTTP/1.1`];
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          if (req.rawHeaders[i].toLowerCase() !== "host") lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+        }
+        lines.push(`Host: 127.0.0.1:${DEV_UI_PORT}`);
+        vite.write(lines.join("\r\n") + "\r\n\r\n");
+        vite.write(head);
+        socket.pipe(vite).pipe(socket);
+      });
+      vite.on("error", () => socket.destroy());
+      socket.on("error", () => vite.destroy());
     } else {
       socket.destroy();
     }
