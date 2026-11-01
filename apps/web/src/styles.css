@@ -44,12 +44,9 @@ button, input, textarea, select { font: inherit; color: inherit; }
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='3'%3E%3Crect width='1' height='1' fill='%23fff' fill-opacity='0.012'/%3E%3C/svg%3E") repeat;
   background-size: 1px 3px;
 }
-.corner {
-  position: absolute; top: 16px; left: 18px; z-index: 20;
-  display: flex; align-items: center; gap: 12px;
-  font: 10px var(--mono); letter-spacing: 0.22em; text-transform: uppercase; color: var(--muted);
-}
-.corner .mark { color: var(--cyan); font-weight: 600; }
+/* the channel switcher; its list opens over G.A.R.T.H.'s panels */
+.corner { position: absolute; top: 14px; left: 14px; z-index: 27; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.chan-sheet { width: min(360px, calc(100vw - 28px)); }
 
 /* status LEDs */
 .led { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: none; }
@@ -231,10 +228,26 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .sigil, .badge { flex: none; width: 32px; height: 32px; display: grid; place-items: center; background: none; border: 0; cursor: pointer; color: var(--cyan); font-size: 14px; }
 .sigil:hover { text-shadow: 0 0 10px var(--cyan); }
 .chan-chip {
-  flex: none; max-width: 180px; height: 26px; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer;
-  background: rgba(79, 209, 255, 0.08); border: 1px solid var(--line); color: var(--cyan); font: 10px var(--mono); letter-spacing: 0.12em; text-transform: uppercase;
+  display: flex; align-items: center; gap: 8px; max-width: min(260px, calc(100vw - 80px)); height: 28px; padding: 0 10px; cursor: pointer;
+  background: var(--glass); backdrop-filter: blur(8px); border: 1px solid var(--line); color: var(--cyan);
+  font: 600 10px var(--mono); letter-spacing: 0.16em; text-transform: uppercase;
 }
-.chan-chip:hover { border-color: var(--line-strong); }
+.chan-chip > span:first-of-type { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chan-chip:hover, .chan-chip.on { border-color: var(--line-strong); box-shadow: var(--glow); }
+.chan-chip .caret { color: var(--muted); font-size: 9px; }
+/* the mic hangs off the bar's left end, level with it; on narrow screens the command line shifts over to make room */
+.mic {
+  --level: 0; position: absolute; right: calc(100% + 12px); bottom: 0; width: 46px; height: 46px; display: grid; place-items: center;
+  background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 50%; color: var(--cyan); cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+.mic:hover:not(:disabled) { border-color: var(--line-strong); box-shadow: var(--glow); }
+.mic:disabled { color: var(--muted); cursor: default; }
+.mic.listening { border-color: var(--cyan); box-shadow: 0 0 0 calc(1px + var(--level) * 7px) rgba(79, 209, 255, calc(0.2 + var(--level) * 0.5)), 0 0 18px rgba(79, 209, 255, 0.45); transition: box-shadow 0.06s linear; }
+.mic.transcribing { color: var(--cyan); border-color: var(--line-strong); animation: blink 0.8s infinite; }
+@media (max-width: 760px) {
+  .command.has-mic { width: calc(100vw - 32px - 58px); transform: translateX(calc(-50% + 29px)); }
+}
 .gear {
   position: absolute; top: 10px; right: 14px; z-index: 26; width: 34px; height: 34px; display: grid; place-items: center;
   background: none; border: 1px solid transparent; color: var(--muted); cursor: pointer; transition: color 0.2s, transform 0.4s;

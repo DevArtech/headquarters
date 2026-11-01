@@ -9,6 +9,7 @@ import { Garth } from "./garth.js";
 import { Tasks } from "./tasks.js";
 import { World } from "./world.js";
 import { loadVoice, voiceConfig } from "./voice.js";
+import { loadStt, sttConfig } from "./stt.js";
 import { applyVoiceSettings } from "./settings.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +39,8 @@ server.on("listening", () => {
   garth.warm().catch(() => {});
   // load the voice model in the background so the first spoken reply isn't delayed
   if (voiceConfig.enabled) loadVoice().catch(() => {});
+  // and the speech model, so the first thing the operator says is transcribed at once
+  if (sttConfig.enabled) loadStt().catch(() => {});
 });
 
 // The HQ machine is also a worksite: run an Outpost in-process.

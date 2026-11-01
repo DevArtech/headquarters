@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BRAIN_NAME, type GarthMessage } from "@hq/protocol";
+import type { GarthMessage } from "@hq/protocol";
 import { activeChannelOf, CLIENT_ID, post, useStore } from "../store";
+import { stt, type MicState } from "../stt";
 import { tts } from "../tts";
 
 /** The one persistent control: a command line to G.A.R.T.H., its latest words, and anything that needs you. */
@@ -12,11 +13,10 @@ export function Command() {
   const voiceOn = useStore((s) => s.voiceOn);
   const setVoice = useStore((s) => s.setVoice);
   const channel = useStore(activeChannelOf);
-  const setChannel = useStore((s) => s.setChannel);
-  const channels = state?.garth.channels ?? [];
   const [text, setText] = useState("");
-  const [panel, setPanel] = useState<null | "history" | "inbox" | "channels">(null);
+  const [panel, setPanel] = useState<null | "history" | "inbox">(null);
   const input = useRef<HTMLInputElement>(null);
+  const mic = useMic();
 
   const notes = state?.notifications;
   const transcript = channel?.transcript;
@@ -33,6 +33,7 @@ export function Command() {
         input.current?.focus();
       } else if (e.key === "Escape") {
         tts.stop();
+        stt.cancel();
         setPanel(null);
         select(null);
         input.current?.blur();
@@ -42,62 +43,32 @@ export function Command() {
     return () => window.removeEventListener("keydown", onKey);
   }, [select]);
 
+  const say = (t: string) => {
+    setPanel(null);
+    post("/api/garth", { text: t, channelId: channel?.id, clientId: CLIENT_ID }).catch((e) => alert(e.message));
+  };
   const send = () => {
     const t = text.trim();
     if (!t) return;
     setText("");
-    setPanel(null);
-    post("/api/garth", { text: t, channelId: channel?.id, clientId: CLIENT_ID }).catch((e) => alert(e.message));
+    say(t);
   };
-  const switchTo = (id: string) => {
-    setChannel(id);
-    setPanel(null);
-    input.current?.focus();
-  };
-  const newChannel = () =>
-    post("/api/channels", {})
-      .then((c: { id: string }) => switchTo(c.id))
+  // press to talk; press again (or pause) to send
+  const talk = () => {
+    if (mic === "listening") return stt.stop();
+    stt
+      .listen()
+      .then((t) => t && say(t))
       .catch((e) => alert(e.message));
+  };
   const toggleInbox = () => {
     setPanel((p) => (p === "inbox" ? null : "inbox"));
     for (const n of notes ?? []) if (!n.read && !n.decision) post(`/api/notifications/${n.id}/read`);
   };
 
   return (
-    <div className="command">
+    <div className={`command ${stt.available ? "has-mic" : ""}`}>
       {panel === "history" && <History transcript={transcript ?? []} />}
-      {panel === "channels" && (
-        <div className="sheet">
-          <button className="new-channel" onClick={newChannel}>+ New channel</button>
-          {channels.map((c) => {
-            const last = [...c.transcript].reverse().find((m) => m.role !== "system");
-            return (
-              <div key={c.id} className={`chan ${c.id === channel?.id ? "on" : ""}`} onClick={() => switchTo(c.id)}>
-                <div className="chan-head">
-                  <span className="chan-name"># {c.name}</span>
-                  <span className="chan-brain">{BRAIN_NAME[c.brain]}</span>
-                  {c.state !== "idle" && <i className="led running" />}
-                  <span className="time">{ago(c.updatedAt)}</span>
-                  {c.id !== "general" && (
-                    <button
-                      className="chan-del"
-                      title="Delete channel"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!confirm(`Delete "${c.name}" and its history?`)) return;
-                        fetch(`/api/channels/${c.id}`, { method: "DELETE" }).then(() => c.id === channel?.id && setChannel("general"));
-                      }}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-                {last && <div className="chan-last">{last.role === "user" ? "You: " : ""}{last.text}</div>}
-              </div>
-            );
-          })}
-        </div>
-      )}
       {panel === "inbox" && (
         <div className="sheet">
           {(notes ?? []).length === 0 && <div className="sheet-empty">Nothing needs you.</div>}
@@ -133,18 +104,16 @@ export function Command() {
         <Caption text={caption} live={!!streaming} onOpen={() => setPanel("history")} />
       )}
 
+      {stt.available && <MicButton state={mic} onClick={talk} />}
       <div className="bar">
         <button className="sigil" onClick={() => setPanel((p) => (p === "history" ? null : "history"))} title="Transcript">◆</button>
-        <button className="chan-chip" onClick={() => setPanel((p) => (p === "channels" ? null : "channels"))} title="Channels">
-          # {channel?.name ?? "General"}
-        </button>
         <input
           id="garth-input"
           ref={input}
           value={text}
           autoComplete="off"
           spellCheck={false}
-          placeholder="Speak to G.A.R.T.H."
+          placeholder={mic === "listening" ? "Listening…" : mic === "transcribing" ? "Transcribing…" : "Speak to G.A.R.T.H."}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
         />
@@ -221,12 +190,31 @@ const Lines = memo(
   (a, b) => a.transcript.length === b.transcript.length && a.transcript[a.transcript.length - 1]?.id === b.transcript[b.transcript.length - 1]?.id,
 );
 
-function ago(ts: number) {
-  const s = (Date.now() - ts) / 1000;
-  if (s < 60) return "now";
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h`;
-  return `${Math.floor(s / 86400)}d`;
+function useMic() {
+  const [mic, setMic] = useState<MicState>(stt.state);
+  useEffect(() => stt.onState(setMic), []);
+  return mic;
+}
+
+/** Talk to G.A.R.T.H.: sits off the left end of the command bar; the ring follows the mic's level while listening. */
+function MicButton({ state, onClick }: { state: MicState; onClick: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useEffect(() => stt.onLevel((l) => ref.current?.style.setProperty("--level", l.toFixed(2))), []);
+  const title = !stt.supported
+    ? "The microphone needs a secure page: open HQ on localhost or over HTTPS"
+    : state === "listening"
+      ? "Listening: pause or press again to send (Esc cancels)"
+      : state === "transcribing"
+        ? "Transcribing…"
+        : "Talk to G.A.R.T.H.";
+  return (
+    <button ref={ref} className={`mic ${state}`} onClick={onClick} disabled={!stt.supported || state === "transcribing"} title={title}>
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
+        <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      </svg>
+    </button>
+  );
 }
 
 /**

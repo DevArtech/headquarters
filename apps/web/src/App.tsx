@@ -1,3 +1,4 @@
+import { Channels } from "./components/Channels";
 import { Command } from "./components/Command";
 import { Inspector } from "./components/Inspector";
 import { SettingsPanel } from "./components/Settings";
@@ -7,7 +8,7 @@ import { Graph } from "./graph/Graph";
 import { useStore } from "./store";
 
 export function App() {
-  const { state, connected, selected, select } = useStore();
+  const { selected, select } = useStore();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const inspecting = !!selected && selected.kind !== "hq";
   const showSettings = settingsOpen && !inspecting; // a selected node's inspector takes the panel
@@ -16,20 +17,10 @@ export function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  // other devices only: outposts on the HQ machine are part of HQ (see graph/layout.ts)
-  const home = state?.outposts.find((o) => o.embedded);
-  const online = state?.outposts.filter((o) => o.status === "online" && !o.embedded && o.hostname !== home?.hostname).length ?? 0;
-  const active = state?.tasks.filter((t) => t.status === "running" || t.status === "needs_input").length ?? 0;
-
   return (
     <div className="stage">
       <Graph />
-      <div className="corner">
-        <span className="mark">◈ HQ</span>
-        <i className={`led ${connected ? "online" : "offline"}`} />
-        <span>{online} outpost{online === 1 ? "" : "s"}</span>
-        <span>{active} active</span>
-      </div>
+      <Channels />
       {!inspecting && (
       <button
         className={`gear ${showSettings ? "on" : ""}`}

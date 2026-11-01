@@ -7,11 +7,15 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { GarthBrainKind, HqToUi } from "@hq/protocol";
 import { listVoices, synthesize, voiceStatus } from "./voice.js";
+import { sttStatus, transcribe } from "./stt.js";
 import { updateSettings, type SettingsPatch } from "./settings.js";
 import type { Fleet } from "./fleet.js";
 import type { Garth } from "./garth.js";
 import type { Tasks } from "./tasks.js";
 import type { World } from "./world.js";
+
+/** Two minutes of 16 kHz float32 audio. */
+const MAX_STT_BYTES = 16_000 * 4 * 120;
 
 /**
  * The Vite dev server `pnpm dev` runs alongside HQ: while it's up, HQ serves the UI from it, so every device
@@ -101,6 +105,19 @@ export function startApi({ world, fleet, tasks, garth, port, token, webDist }: A
     try {
       const wav = await synthesize(text.slice(0, 1000), voice);
       return new Response(wav, { headers: { "content-type": "audio/wav", "cache-control": "no-store" } });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 503 as 400);
+    }
+  });
+
+  // G.A.R.T.H.'s ears: the operator's speech in (16 kHz mono float32 PCM), text out
+  app.get("/api/stt", (c) => c.json(sttStatus()));
+  app.post("/api/stt", async (c) => {
+    const body = await c.req.arrayBuffer();
+    if (!body.byteLength || body.byteLength % 4) return c.json({ error: "expected float32 PCM" }, 400);
+    if (body.byteLength > MAX_STT_BYTES) return c.json({ error: "too long: two minutes at most" }, 413 as 400);
+    try {
+      return c.json({ text: await transcribe(new Float32Array(body)) });
     } catch (e) {
       return c.json({ error: (e as Error).message }, 503 as 400);
     }
