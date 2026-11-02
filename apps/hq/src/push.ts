@@ -165,6 +165,16 @@ function onNotification(n: Notification, opts: NotifyOptions) {
   void send({ title, ...(body ? { body } : {}), tag: n.taskId ? `task-${n.taskId}` : `n-${n.id}`, url: urlFor(n), level: kind });
 }
 
+/**
+ * What G.A.R.T.H. said in an [event] turn with no page open to hear it. Forced, since by default a successful task's
+ * result wouldn't otherwise push, but pushEnabled and quiet hours still win. About a task, it replaces that task's last push.
+ */
+export function pushWords(words: string, taskId?: string) {
+  if (!world || !world.push.subscriptions.length || !shouldPush(world.settings, ["info"], true)) return;
+  if (taskId) pushedTask.set(taskId, Date.now());
+  void send({ title: "G.A.R.T.H.", body: words, tag: taskId ? `task-${taskId}` : `words-${Date.now()}`, url: taskId ? urlFor({ taskId }) : "/", level: "info" });
+}
+
 /** Task failures G.A.R.T.H. hears about don't always become a notification: push those too (unless one just went out for the task). */
 function onTaskFinished(task: Task) {
   if (!world || task.status !== "failed" || !world.push.subscriptions.length) return;

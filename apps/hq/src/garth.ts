@@ -7,6 +7,8 @@ import { AcpBrain, antigravityAgent, antigravitySignedIn, sweepAgentTemp } from 
 import { ClaudeCodeBrain, type Sink } from "./garth-cc.js";
 import { CursorBrain, cursorSignedIn } from "./garth-cursor.js";
 import { CodexBrain } from "./garth-codex.js";
+import { ReplyFilter } from "./garth-reply-filter.js";
+import { pushWords } from "./push.js";
 import { INTEGRATION_TOOLS, TOOLS, createToolRunner, reachTargets, turnCause, type ToolRunner, type TurnCause } from "./garth-tools.js";
 import { makeBridgeKey, sameSecret } from "./secrets.js";
 import type { Fleet } from "./fleet.js";
@@ -89,12 +91,15 @@ export interface PhoneTurnHooks {
   delta(text: string): void;
   message(text: string): void;
   done(): void;
+  /** Whether the call still wants this turn's words: not once the operator has talked over it or the call is ending. */
+  listening(): boolean;
 }
 
 /** What the stall watchdog knows about the turn a channel is running. */
 interface TurnWatch {
   last: number; // when it last showed any sign of life
   tools: number; // HQ tool calls in flight for it (MCP bridge or API brain, through the runner)
+  worked: boolean; // it used a tool, so a turn nobody was waiting on did something even if it said nothing
   stalled: boolean;
   rebooted: boolean; // the operator stopped it: reboot() says so, so it isn't reported as an error too
 }
@@ -121,6 +126,10 @@ function handoff(from: GarthBrainKind, to: GarthBrainKind, transcript: GarthMess
   if (!lines.length) return "";
   return `[context] The operator just moved this channel from the ${BRAIN_NAME[from]} harness to you on ${BRAIN_NAME[to]}. You don't share that harness's memory, so here is the recent conversation, oldest first:\n${lines.join("\n")}\n[end context]\n\n`;
 }
+
+/** The one reminder a turn that ended with no words gets. Not the operator's words, and it can't be taken for them. */
+const NUDGE_OPERATOR = "[system] Your last turn ended without a word to the operator, who is waiting for an answer. Answer them now, in a sentence or two. This reminder comes from Headquarters, once, and isn't from the operator.";
+const NUDGE_UNPROMPTED = "[system] You ended that turn with no words and no action. If the operator needs to know something from it, tell them now, in a sentence. This reminder comes from Headquarters, once, and isn't from the operator.";
 
 const ENDED = new Set<Task["status"]>(["done", "failed", "cancelled"]);
 const FIRST_VISIT_MS = 24 * 3_600_000;
@@ -192,7 +201,7 @@ export class Garth {
     // every tool call from every brain comes through here: it counts toward the turn it arrived during, even if silent
     this.run = async (name, input, ctx) => {
       const watch = this.watches.get(ctx.channelId);
-      if (watch) watch.tools++, (watch.last = Date.now());
+      if (watch) watch.tools++, (watch.worked = true), (watch.last = Date.now());
       // only G.A.R.T.H. itself shows on the graph, not whatever else holds HQ_TOKEN; a slow read keeps pulsing until it's back
       const targets = ctx.garth ? reachTargets(name, input) : [];
       const reach = () => targets.forEach((targetId) => world.toUi({ type: "garth.reach", targetId }));
@@ -605,6 +614,23 @@ export class Garth {
     );
   }
 
+  /**
+   * A turn ended with no words, even after its reminder if it got one. The operator always hears about their own turn. A
+   * turn they didn't start is only reported if what it was about would otherwise be lost: no tool was used, no page is
+   * open, and it's a due schedule, a finished task's event or HQ's own report of a stopped turn. Other events come with a
+   * notification of their own, and a task that's only gone quiet has no outcome yet.
+   */
+  private reportNoAnswer(channelId: string, t: PendingTurn, worked: boolean) {
+    const task = t.cause?.taskId ? this.world.tasks.get(t.cause.taskId) : undefined;
+    const own = t.cause?.operator && !t.cause.scheduled;
+    if (!own && (worked || this.world.pages || !(t.cause?.scheduled || t.notice || (task && ENDED.has(task.status))))) return;
+    console.warn(`[garth:${channelId}] a turn ended without an answer`);
+    const body = task ? `A turn about task "${task.title}" (${task.status}) ended without an answer.` : "A turn ended without an answer. Please ask again if you still need one.";
+    this.world.say(channelId, "system", body);
+    // someone on the call has just heard so, and needn't have their phone buzz as well
+    this.world.notify({ level: "warn", title: "G.A.R.T.H. didn't answer", body, channelId, ...(task ? { taskId: task.id } : {}) }, t.cause?.phone ? { push: false } : {});
+  }
+
   /** Queue a turn. It is saved (hq.json) until it starts, so a restart replays it. notice: HQ's own report of a stopped or interrupted turn. */
   private enqueue(channelId: string, text: string, cause?: TurnCause, notice?: boolean, hooks?: PhoneTurnHooks) {
     const item: PendingTurn = { text, ts: Date.now(), ...(cause ? { cause } : {}), ...(notice ? { notice } : {}) };
@@ -657,24 +683,39 @@ export class Garth {
     rt.busy = true;
     this.world.emit("garth.busy", true);
     this.world.setChannelState(channelId, "thinking");
-    const watch: TurnWatch = { last: Date.now(), tools: 0, stalled: false, rebooted: false };
+    const watch: TurnWatch = { last: Date.now(), tools: 0, worked: false, stalled: false, rebooted: false };
     this.watches.set(channelId, watch);
     const alive = () => void (watch.last = Date.now());
     const hooks = this.phoneHooks.get(item);
-    const sink: Sink = {
+    const said: string[] = []; // complete blocks
+    let streaming = ""; // the block on its way, for a brain that never completes it
+    const words = () => [...said, streaming].join(" ");
+    const filter = new ReplyFilter({
       delta: (t) => {
-        alive();
+        streaming += t;
         hooks?.delta(t);
         this.world.setChannelState(channelId, "speaking");
         this.world.toUi({ type: "garth.delta", channelId, text: t });
       },
       message: (t) => {
-        alive();
+        said.push(t);
+        streaming = "";
         hooks?.message(t);
         this.world.say(channelId, "garth", t);
       },
+    });
+    const sink: Sink = {
+      delta: (t) => {
+        alive();
+        filter.delta(t);
+      },
+      message: (t) => {
+        alive();
+        filter.message(t);
+      },
       activity: (a) => {
         alive();
+        watch.worked = true;
         this.world.setChannelState(channelId, "thinking");
         this.world.toUi({ type: "garth.activity", channelId, text: a });
       },
@@ -683,7 +724,9 @@ export class Garth {
     // settles the turn even if the brain never does
     let settle!: (e: Error) => void;
     const cancelled = new Promise<never>((_, reject) => (settle = reject));
+    let stopped = false;
     rt.cancel = (reason) => {
+      stopped = true;
       settle(new Error(reason));
       rt.brain.abort(reason);
     };
@@ -699,6 +742,23 @@ export class Garth {
     }, Math.max(250, Math.min(60_000, this.stallMs / 4)));
     try {
       await Promise.race([rt.brain.turn(text, sink), cancelled]);
+      filter.end();
+      const spoke = () => /[\p{L}\p{N}]/u.test(words());
+      const own = item.cause?.operator && !item.cause.scheduled;
+      const unprompted = item.text.startsWith("[event]") || item.cause?.scheduled;
+      const listening = () => !stopped && (hooks?.listening() ?? true);
+      // at most once, and part of this turn: still in flight, so the watchdog, a reboot and a crash treat it as they do the
+      // turn, and a crash reports the turn once with nothing left to replay. It isn't queued, so nothing can cut in ahead of it
+      if (!spoke() && listening() && (own || (unprompted && !watch.worked))) {
+        alive();
+        await Promise.race([rt.brain.turn(own ? NUDGE_OPERATOR : NUDGE_UNPROMPTED, sink), cancelled]);
+        filter.end();
+      }
+      if (!spoke()) {
+        if (listening()) this.reportNoAnswer(channelId, item, watch.worked);
+      } else if (item.text.startsWith("[event]") && !this.world.pages) {
+        pushWords(clip(words()), item.cause?.taskId);
+      }
     } catch (e) {
       if (watch.stalled) this.reportStall(channelId, item, quietFor, onTool);
       else if (!rt.gone && !watch.rebooted) {

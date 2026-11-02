@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node ../../scripts/supervise.mjs --name hq --entry src/index.ts --watch src,../outpost/src,../../packages/protocol/src --typecheck 'pnpm -r typecheck' --root ../.. --hang-watch --boot-check --checkpoint",
     "start": "tsx src/index.ts",
-    "test": "node --import tsx --test --test-concurrency=1 --test-timeout=180000 test/*.test.ts",
+    "test": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.json"
   },

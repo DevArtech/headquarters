@@ -369,8 +369,9 @@ export function startApi({ world, fleet, tasks, garth, port, hostname, token, pr
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
         uiClients.add(ws);
+        world.pages = uiClients.size;
         ws.send(JSON.stringify({ type: "snapshot", state: world.snapshot() } satisfies HqToUi));
-        ws.on("close", () => (uiClients.delete(ws), world.seen()));
+        ws.on("close", () => (uiClients.delete(ws), (world.pages = uiClients.size), world.seen()));
       });
     } else if (url.pathname === "/ws/outpost") {
       if (process.env.HQ_BOOT_CHECK === "1") {

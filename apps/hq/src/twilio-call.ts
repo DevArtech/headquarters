@@ -634,6 +634,8 @@ export function voicemailWording(heard: string, own = "") {
   });
 }
 
+/** Said when a turn on a call ends with nothing said. */
+const LOST_THREAD = "Sorry, I lost my thread. Could you say that again?";
 const GOODBYE = /^(?:(?:ok|okay|alright|right|thanks|thank you)[,.!\s]+)*(?:good[\s-]?bye|bye(?:[\s-]bye)?|hang up(?: now)?)(?:[,.!\s]+(?:now|then|thanks|thank you|garth))*[.!?\s]*$/i;
 
 const phoneContext = (heard: string, how: string, interrupted: "reply" | "opening unheard" | false) =>
@@ -895,9 +897,16 @@ class CallSession {
         clearTimeout(turn.watchdog);
         this.reply(turn, turn.splitter.flush());
         this.turns = this.turns.filter((x) => x !== turn);
+        // no words and nothing else on its way to answer them, so the line would stay silent
+        if (!turn.spoke && !turn.muted && !this.over && !this.closing && !this.turns.length && !this.hearingCount && !this.heldWords.length) {
+          clearTimeout(this.filler);
+          this.filler = undefined;
+          this.speak([LOST_THREAD]);
+        }
         if (this.over && !this.turns.some((t) => t.started && !t.done)) this.wrapUp?.();
         this.settle();
       },
+      listening: () => !turn.muted && !this.over && !this.closing,
     });
     this.watchQueue(turn);
   }

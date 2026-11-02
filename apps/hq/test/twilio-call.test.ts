@@ -42,11 +42,25 @@ const fs = require("node:fs");
 const readline = require("node:readline");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
+let rescue = false; // SILENT says nothing, and neither does the reminder that follows unless RESCUE was in that turn too
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const text = JSON.parse(line).message.content;
   fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (/^HOLD|^\\[event\\](?![\\s\\S]*EVENTSAY)|said: "HOLD| HOLD"$/.test(text) || fs.existsSync(${JSON.stringify(path.join(sb.root, "hold-turns"))})) return;
   say({ type: "system", subtype: "init" });
+  if (/SLOWSILENT/.test(text)) {
+    const until = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(path.join(sb.root, "release"))})) return;
+      clearInterval(until);
+      say({ type: "result", subtype: "success", is_error: false, result: "" });
+    }, 20);
+    return;
+  }
+  if (/SILENT/.test(text) || (text.startsWith("[system]") && !rescue)) {
+    rescue = /RESCUE/.test(text);
+    say({ type: "result", subtype: "success", is_error: false, result: "" });
+    return;
+  }
   if (/AFTERHANGUP/.test(text)) {
     // a brain that says goodbye, calls call_end, then writes a closing line for the app
     say({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Goodbye for now" } } });
@@ -60,7 +74,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     }, 50);
     return;
   }
-  const reply = /LONG/.test(text) ? "This is a long reply that goes on for some time. It has a second sentence as well. And a third one to be sure. Then there is a fourth." : "Certainly, it is done.";
+  const reply = /PHRASE/.test(text) ? "No response requested." : /LONG/.test(text) ? "This is a long reply that goes on for some time. It has a second sentence as well. And a third one to be sure. Then there is a fourth." : "Certainly, it is done.";
   if (/STREAM/.test(text)) for (const piece of reply.match(/.{1,9}/g)) say({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: piece } } });
   say({ type: "assistant", message: { content: [{ type: "text", text: reply }] } });
   say({ type: "result", subtype: "success", is_error: false, result: reply });
@@ -811,6 +825,69 @@ test("a slow reply gets a spoken filler, and a task's event in the channel isn't
   await waitFor("the greeting", () => r.models().some((m) => m.tts === "Go ahead."));
   await r.say(c, "HOLD think about it");
   await waitFor("the filler", () => r.models().some((m) => m.tts === "One moment."), { logs: r.hq.logs });
+  await r.endCall(c);
+});
+
+const LOST_THREAD = "Sorry, I lost my thread. Could you say that again?";
+const spokenLost = (r: Rig) => r.models().filter((m) => m.tts === LOST_THREAD).length;
+
+test("a turn on a call with no words, even after its reminder, says the fallback line once, and the call goes on", async () => {
+  const r = await fresh({ TIMING: JSON.stringify({ fillerMs: 100000 }) });
+  const { sid, streamPath: p } = await r.verified();
+  const c = await r.stream(p, sid);
+  await waitFor("the greeting", () => r.models().some((m) => m.tts === "Go ahead."));
+  await r.say(c, "SILENT are you there");
+  await waitFor("the fallback", () => spokenLost(r) === 1, { logs: r.hq.logs });
+  await sleep(300);
+  assert.equal(spokenLost(r), 1);
+  assert.equal(r.sb.turns().filter((t) => t.startsWith("[system]")).length, 1, "one reminder");
+  const notes = (await r.sb.state()).notifications.filter((n: { title: string }) => n.title === "G.A.R.T.H. didn't answer");
+  assert.equal(notes.length, 1);
+  await r.say(c, "now then");
+  await waitFor("the next reply", () => r.models().some((m) => m.tts?.includes("Certainly")), { logs: r.hq.logs });
+  assert.equal(spokenLost(r), 1, "a turn with words doesn't say it");
+  await r.endCall(c);
+});
+
+test("on a call the phrase is never spoken, whole or streamed, and a reminder that gets words needs no fallback", async () => {
+  const r = await fresh({ TIMING: JSON.stringify({ fillerMs: 100000 }) });
+  const { sid, streamPath: p } = await r.verified();
+  const c = await r.stream(p, sid);
+  await waitFor("the greeting", () => r.models().some((m) => m.tts === "Go ahead."));
+  await r.say(c, "STREAM PHRASE hello");
+  await waitFor("the fallback", () => spokenLost(r) === 1, { logs: r.hq.logs });
+  await r.say(c, "PHRASE hello again");
+  await waitFor("the fallback again", () => spokenLost(r) === 2, { logs: r.hq.logs });
+  assert.ok(!r.models().some((m) => /requested/i.test(m.tts ?? "")), "the phrase reached the voice");
+  assert.ok(!/requested/i.test(await r.transcript("Phone")), "the phrase reached the transcript");
+
+  await r.say(c, "RESCUE SILENT last try");
+  await waitFor("the reminder's answer", () => r.models().some((m) => m.tts?.includes("Certainly")), { logs: r.hq.logs });
+  await sleep(300);
+  assert.equal(spokenLost(r), 2);
+  await r.endCall(c);
+});
+
+test("a turn on a call that the operator talked over isn't reminded, and says no fallback", async () => {
+  const r = await fresh({ TIMING: JSON.stringify({ fillerMs: 100 }) });
+  const { sid, streamPath: p } = await r.verified();
+  const c = await r.stream(p, sid);
+  await waitFor("the greeting", () => r.models().some((m) => m.tts === "Go ahead."));
+  await waitFor("it to finish", async () => {
+    const before = c.media;
+    await sleep(120);
+    return before === c.media;
+  });
+  await sleep(LEAD_MS);
+  await r.say(c, "SLOWSILENT wait for it");
+  await waitFor("the filler", () => r.models().some((m) => m.tts === "One moment."), { logs: r.hq.logs });
+  await c.speak(300, 0.8); // over the filler: this turn is muted, with no words said
+  await waitFor("the clear", () => c.clears === 1, { logs: r.hq.logs });
+  fs.writeFileSync(path.join(r.sb.root, "release"), "");
+  await waitFor("the turn to end", () => !r.saved().inFlightTurns, { logs: r.hq.logs });
+  await sleep(300);
+  assert.deepEqual(r.sb.turns().filter((t) => t.startsWith("[system]")), []);
+  assert.equal(spokenLost(r), 0);
   await r.endCall(c);
 });
 

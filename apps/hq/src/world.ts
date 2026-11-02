@@ -131,6 +131,8 @@ export class World extends EventEmitter {
   speaker?: string;
   /** When the operator last had a page open (kept fresh while one is): the briefing on their next visit covers what happened since. */
   lastSeen?: number;
+  /** Pages connected right now (api.ts). Never saved. */
+  pages = 0;
   /** Brains installed on this machine, preferred first (set by G.A.R.T.H. at boot). */
   brains: GarthBrainKind[] = [];
   /** Operator settings: defaults for new channels and page loads (see settings.ts). */

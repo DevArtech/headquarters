@@ -46,7 +46,7 @@ Proposed 2026-11-01.
 
 | # | Item | Status |
 |---|---|---|
-| 1 | Every turn answers | Approved |
+| 1 | Every turn answers | Done in code; a real call and a real phone are still to verify it |
 | 2 | Tasks not done until the work finishes | Approved |
 | 3 | Commit the working tree, checkpoint-based rollback, and move this ledger into the repo | Approved; this work |
 | 4 | Warm the brain on calls, with a first-reply timeline | Not approved so far |
