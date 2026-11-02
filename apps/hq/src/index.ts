@@ -16,6 +16,7 @@ import { startScheduler } from "./schedules.js";
 import { startPush } from "./push.js";
 import { startSignal } from "./signal.js";
 import { startPhone } from "./phone.js";
+import { startCar } from "./car.js";
 import { callActive, startCalls } from "./twilio-call.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -78,6 +79,9 @@ startPhone(world, { port, hostname });
 
 // live calls with G.A.R.T.H. over its Twilio number (twilio-call.ts): nothing happens until Twilio calls a webhook
 startCalls(world, garth);
+
+// the Android Auto panel: nothing happens until car_pair, and then only over Tailscale (car.ts)
+startCar(world, garth, { port });
 
 // reminders and recurring work: due schedules (and ones missed while HQ was down) wake G.A.R.T.H. in their channel
 startScheduler(world, (channelId, text, taskId, noCall) => garth.scheduled(channelId, text, taskId, noCall));

@@ -15,6 +15,7 @@ import * as push from "./push.js";
 import { iconPng } from "./icons.js";
 import { SPOTIFY_CALLBACK_PATH, handleCallback as handleSpotifyCallback } from "./spotify.js";
 import { phoneUpgrade, redeemCode } from "./phone.js";
+import { acceptTurn as acceptCarTurn, carAuthorized, fromTailnet, redeemCode as redeemCarCode, replyStream as carReplyStream } from "./car.js";
 import { CALL_AUDIO_PATH, callAudioResponse } from "./twilio.js";
 import { TWILIO_PATH, twilioUpgrade, twilioWebhook } from "./twilio-call.js";
 import type { Fleet } from "./fleet.js";
@@ -102,7 +103,25 @@ export function startApi({ world, fleet, tasks, garth, port, hostname, token, pr
     await new Promise((r) => setTimeout(r, 300));
     return c.body("That pairing code isn't valid: it may be used up or expired. Ask G.A.R.T.H. for a new one.\n", 404, headers);
   });
-  app.use("/api/*", auth.requireApi);
+  // the car app's pairing, also without the HQ token: valid only for a car_pair code (one-shot, 10 minutes), and only
+  // over Tailscale. POST alone, so nothing that merely follows a link can spend it
+  app.post("/car/pair", async (c) => {
+    const headers = { "cache-control": "no-store" };
+    const remote = (c.env as { incoming?: IncomingMessage } | undefined)?.incoming?.socket.remoteAddress;
+    const { code } = await c.req.json<{ code?: unknown }>().catch(() => ({}) as { code?: unknown });
+    const paired = fromTailnet(remote, (h) => c.req.header(h)) ? redeemCarCode(code, (remote ?? "unknown").replace(/^::ffff:/, "")) : null;
+    if (paired) return c.json(paired, 200, headers);
+    await new Promise((r) => setTimeout(r, 300));
+    return c.json({ error: "That pairing code isn't valid: it may be used up or expired. Ask G.A.R.T.H. for a new one." }, 404, headers);
+  });
+  // the car credential opens its own few routes (car.ts) and no others; everything else needs HQ_TOKEN, as ever
+  const carRequests = new WeakSet<Request>();
+  app.use("/api/*", (c, next) => {
+    const remote = (c.env as { incoming?: IncomingMessage } | undefined)?.incoming?.socket.remoteAddress;
+    if (!carAuthorized(c.req.method, new URL(c.req.url).pathname, c.req.header("authorization"), remote, (h) => c.req.header(h))) return auth.requireApi(c, next);
+    carRequests.add(c.req.raw);
+    return next();
+  });
   app.get("/login", auth.login);
   app.post("/login", auth.login);
   const json = (c: { json: (v: unknown, s?: 200 | 400 | 404) => Response }, fn: () => Promise<unknown> | unknown) =>
@@ -120,7 +139,18 @@ export function startApi({ world, fleet, tasks, garth, port, hostname, token, pr
     world.changed();
   };
 
+  // one turn's words and state for the car app, and nothing else. HQ_TOKEN gets no stream here: it has /ws/ui
+  app.get("/api/car/replies", (c) => {
+    if (!carRequests.has(c.req.raw)) return c.json({ error: "not for this credential" }, 403);
+    const since = Number(c.req.query("since"));
+    return carReplyStream(c.req.query("turn"), Number.isInteger(since) && since > 0 ? since : 0);
+  });
+
   app.post("/api/garth", async (c) => {
+    if (carRequests.has(c.req.raw)) {
+      const r = acceptCarTurn(await c.req.json<Parameters<typeof acceptCarTurn>[0]>().catch(() => null));
+      return c.json(r.json, r.status);
+    }
     const { text, channelId, clientId, messageId } = await c.req.json<{ text: string; channelId?: string; clientId?: string; messageId?: unknown }>();
     // messageId is optional: the UI's outbox sends one so that a resend is acknowledged without a second turn
     if (messageId !== undefined && (typeof messageId !== "string" || !messageId || messageId.length > MAX_MESSAGE_ID)) return c.json({ error: "bad messageId" }, 400);

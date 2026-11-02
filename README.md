@@ -143,6 +143,10 @@ G.A.R.T.H. can send texts and place calls from the operator's Android phone thro
 - **Termux:API can hang** without its app or a permission. The client gives each command a deadline and reports what to check.
 - This has been tested only with stub `termux-*` commands, never on a real phone.
 
+## Car (Android Auto)
+
+`apps/car` is a native Android Auto panel: tap Talk, speak, and the reply plays through the car in G.A.R.T.H.'s voice. Ask G.A.R.T.H. to pair it (`car_pair`, `car_status`, `car_unpair`). Its turns go to a dedicated **Car** channel, whose prompt says the operator is driving. Its credential (`apps/hq/src/car.ts`) opens only `/api/stt`, `/api/tts`, `POST /api/garth` and `GET /api/car/replies`, only over Tailscale: never from Funnel, Cloudflare or the LAN. It needs HTTPS on the tailnet (`tailscale serve --bg 4800`; `HQ_CAR_URL` overrides it). **A turn from the car has G.A.R.T.H.'s powers, and there's no PIN, so a lost phone can use them until you say "unpair the car app".** Building, pairing, testing and the security detail are in [apps/car/README.md](apps/car/README.md).
+
 ## Phone number (G.A.R.T.H. only)
 
 G.A.R.T.H. has its own Twilio number (`apps/hq/src/twilio.ts`, plain `fetch`, no SDK). It can call the operator and speak one message, and, once set up as under [Live calls](#live-calls), hold a live two-way conversation in either direction. This is separate from the Android phone above.

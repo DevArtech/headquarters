@@ -10,6 +10,7 @@ import { hqCodeHash, rollbackOutpost, updateOutpost } from "./deploy.js";
 import * as spotify from "./spotify.js";
 import * as signal from "./signal.js";
 import * as phone from "./phone.js";
+import * as car from "./car.js";
 import * as twilio from "./twilio.js";
 import * as calls from "./twilio-call.js";
 import { spokenYes } from "./twilio-audio.js";
@@ -458,6 +459,22 @@ export const TOOLS: Tool[] = [
     input_schema: { type: "object", properties: { draftId: str("The draftId phone_call_draft returned") }, required: ["draftId"] },
   },
   {
+    name: "car_status",
+    description: "The Android Auto panel's pairing: paired or not, when, and when its credential was last used. No secrets.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "car_pair",
+    description:
+      "Pair the G.A.R.T.H. car app on the operator's phone: puts a QR code and a line of text on their screen, valid once for 10 minutes, for them to scan or paste into the app while parked. The result doesn't contain the code. It needs HTTPS on the tailnet; if it says how to get that, tell them. It can't run from the car itself. repair: true replaces an app already paired.",
+    input_schema: { type: "object", properties: { repair: { type: "boolean", description: "Pair again even though the car app is paired (optional)" } } },
+  },
+  {
+    name: "car_unpair",
+    description: "Revoke the car app when the operator asks, for instance if the phone is lost: its credential stops working at once, and whatever it left queued or running in the Car channel stops.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
     name: "call_operator",
     description:
       "Ring the operator's phone from your own Twilio number and speak one message. It can only ever call the operator: their number is fixed in Headquarters' configuration, and no one else can be dialled. One-way unless conversation is true: don't ask them questions in a one-way call. With conversation: true the message is said first and then you talk, their words arriving as turns in this channel, so end your turn after placing it; if a machine answers it gets the message and nothing else. Only your own turns and the operator's schedules can open a conversation. Use it when they ask (\"call me at 8\", from a schedule works) or when something can't wait. No read-back is needed. " +
@@ -511,30 +528,36 @@ export const INTEGRATION_TOOLS = new Set([
   "integrations_status", "spotify_connect", "spotify_status", "spotify_devices", "spotify_play", "spotify_pause", "spotify_next", "spotify_previous", "spotify_volume", "spotify_queue",
   "signal_status", "signal_link", "signal_contacts", "signal_messages", "signal_draft", "signal_send",
   "phone_status", "phone_pair", "phone_unpair", "phone_contacts", "phone_sms_draft", "phone_sms_send", "phone_call_draft", "phone_call_place",
+  "car_status", "car_pair", "car_unpair",
   "call_operator", "call_end", "call_status", "call_voicemail_test", "call_voicemail_results", "twilio_status",
 ]);
 /** These need the operator present: not even a [scheduled] turn may use them. */
-const OPERATOR_PRESENT = new Set(["signal_draft", "signal_send", "signal_link", "spotify_connect", "phone_pair", "phone_unpair", "phone_sms_draft", "phone_sms_send", "phone_call_draft", "phone_call_place", "call_end", "call_voicemail_test", "call_voicemail_results"]);
+const OPERATOR_PRESENT = new Set(["signal_draft", "signal_send", "signal_link", "spotify_connect", "phone_pair", "phone_unpair", "phone_sms_draft", "phone_sms_send", "phone_call_draft", "phone_call_place", "call_end", "call_voicemail_test", "call_voicemail_results", "car_pair", "car_unpair"]);
+/** Setting up an account or a device takes a screen, and whoever holds the car app shouldn't be able to add one. */
+const NOT_FROM_THE_CAR = new Set(["car_pair", "phone_pair", "phone_unpair", "signal_link", "spotify_connect", "call_voicemail_test"]);
 
 const DRAFTS = new Set(["signal_draft", "phone_sms_draft", "phone_call_draft"]);
 const SENDS = new Set(["signal_send", "phone_sms_send", "phone_call_place"]);
-/** The turn that last drafted something in each channel: on a call, the send has to come in a later one. */
+/** The turn that last drafted something in each channel: on a call or in the car, the send has to come in a later one. */
 const draftedIn = new Map<string, TurnCause>();
 
 /**
- * On a live call a send needs the operator's answer, in code and not only in the brain's instructions: a turn whose own
+ * By voice a send needs the operator's answer, in code and not only in the brain's instructions: a turn whose own
  * words are a plain yes, later than the turn that made the draft, so that there was a chance to read it back.
  */
 function spokenYesRefusal(channelId: string, cause: TurnCause): string | undefined {
-  if (draftedIn.get(channelId) === cause) return "Read the draft's recipient and exact text back to the operator and end this turn: on a call, sending takes their spoken yes in a later turn.";
-  if (!spokenYes(cause.heard ?? "")) return "On a call, sending takes a clear spoken yes as the operator's whole answer, and what they just said wasn't one. Ask them again.";
+  const where = cause.car ? "in the car" : "on a call";
+  if (draftedIn.get(channelId) === cause) return `Read the draft's recipient and exact text back to the operator and end this turn: ${where}, sending takes their spoken yes in a later turn.`;
+  if (!spokenYes(cause.heard ?? "")) return `${where[0].toUpperCase()}${where.slice(1)}, sending takes a clear spoken yes as the operator's whole answer, and what they just said wasn't one. Ask them again.`;
+  // the app says when the reply before this one was cut short, which may have been the read-back this yes answers
+  if (cause.cutOff) return "They didn't hear all of your last reply, so this yes may not cover the whole draft. Read the recipient and exact text back again and ask once more.";
 }
 
 /** garth: the call comes from one of G.A.R.T.H.'s own brains (the API brain, or an MCP bridge with the bridge key). */
 export type ToolContext = { channelId: string; garth?: boolean };
 
 /** What started a channel's current turn: the operator (a message, or a decision about a task), or a task's result. */
-export type TurnCause = { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean; heard?: string };
+export type TurnCause = { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean; car?: boolean; cutOff?: boolean; heard?: string };
 /** Set by G.A.R.T.H. for the length of each turn, so the tasks it dispatches know where they came from. */
 export const turnCause = new Map<string, TurnCause>();
 export type ToolRunner = (name: string, input: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
@@ -577,7 +600,8 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         if (refused) throw new Error(refused);
       } else if (!cause?.operator) throw new Error("Spotify, Signal and the phone are only available in a turn the operator started, not one started by a task or event.");
       if (cause?.scheduled && OPERATOR_PRESENT.has(name)) throw new Error(`${name} needs the operator present; it can't run from a scheduled turn.`);
-      if (cause?.phone && SENDS.has(name)) {
+      if (cause?.car && NOT_FROM_THE_CAR.has(name)) throw new Error(`${name} needs a screen, so it can't run from the car. It can wait until the operator is parked.`);
+      if ((cause?.phone || cause?.car) && SENDS.has(name)) {
         const refused = spokenYesRefusal(ctx.channelId, cause);
         if (refused) throw new Error(refused);
       }
@@ -857,6 +881,12 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         return phone.callDraft(ctx.channelId, s("to") ?? "");
       case "phone_call_place":
         return phone.callPlace(ctx.channelId, s("draftId") ?? "");
+      case "car_status":
+        return car.status();
+      case "car_pair":
+        return car.pair(ctx.channelId, input.repair === true);
+      case "car_unpair":
+        return car.unpair(ctx.channelId);
       case "call_operator": {
         if (input.conversation !== undefined && typeof input.conversation !== "boolean") throw new Error("conversation must be true or false.");
         if (calls.callActive()) throw new Error("I'm already on a call, and there can only be one at a time.");

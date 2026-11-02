@@ -32,7 +32,7 @@ export interface Channel {
 /** A G.A.R.T.H. turn waiting behind its channel's current one ([event], [scheduled], operator messages…). */
 export interface PendingTurn {
   text: string;
-  cause?: { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean };
+  cause?: { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean; car?: boolean };
   ts: number;
   notice?: boolean; // HQ's own report of a stopped or interrupted turn: if this one goes the same way, it isn't reported in turn
 }
@@ -70,6 +70,8 @@ const HOUSEKEEPING_EVERY = 60 * 60_000; // old tasks to the archive, read notifi
 const ENDED_TASK = new Set<Task["status"]>(["done", "failed", "cancelled"]);
 const MAX_CLIENT_MESSAGE_IDS = 200; // operator messages remembered for dedupe, newest kept
 export const DEFAULT_CHANNEL = "general";
+/** The car app's channel (car.ts). A fixed id, not a name, so renaming a channel can't change where its turns go or what its prompt says. */
+export const CAR_CHANNEL = "car";
 /**
  * The HQ machine's own outpost. Normally its own process next to HQ (`pnpm dev` / `pnpm start`), so its agents
  * outlive HQ restarts like any remote outpost's; with HQ_EMBED_OUTPOST it runs inside HQ and they die with HQ.
@@ -514,6 +516,17 @@ export class World extends EventEmitter {
   createChannel(name = "New channel"): Channel {
     const now = Date.now();
     const c: Channel = { id: newId("c_"), name, createdAt: now, updatedAt: now, transcript: [], state: "idle" };
+    this.channels.set(c.id, c);
+    this.changed();
+    return c;
+  }
+
+  /** The Car channel, made again if the operator deleted it: channel() would otherwise send its turns to General. */
+  carChannel(): Channel {
+    const found = this.channels.get(CAR_CHANNEL);
+    if (found) return found;
+    const now = Date.now();
+    const c: Channel = { id: CAR_CHANNEL, name: "Car", createdAt: now, updatedAt: now, transcript: [], state: "idle" };
     this.channels.set(c.id, c);
     this.changed();
     return c;

@@ -229,7 +229,7 @@ function newCode() {
   return code;
 }
 
-const copyBox = (command: string) => `<div style="display:grid;gap:8px">
+export const copyBox = (command: string) => `<div style="display:grid;gap:8px">
 <textarea id="c" readonly rows="4" style="width:100%;font:13px/1.4 var(--mono),monospace;color:var(--text);background:transparent;border:1px solid var(--line);border-radius:6px;padding:8px;resize:none" onclick="this.select()">${command}</textarea>
 <button style="padding:10px;font:inherit;color:var(--text);background:transparent;border:1px solid var(--line);border-radius:6px" onclick="var c=document.getElementById('c');c.select();c.setSelectionRange(0,9999);var ok=false;try{ok=document.execCommand('copy')}catch(e){};this.textContent=ok?'Copied':'Selected: long-press to copy'">Copy</button>
 </div>`;
