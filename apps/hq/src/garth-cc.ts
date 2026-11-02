@@ -8,6 +8,32 @@ export interface Sink {
   delta(text: string): void; // streamed text as it is generated
   message(text: string): void; // a completed block of spoken text
   activity(text: string): void; // a tool call, described in a few words
+  alive(): void; // anything else showing the turn is moving (tool results, thinking, sub-agents): for the stall watchdog, never shown
+}
+
+/** How long a brain has to go after SIGTERM before SIGKILL. */
+const ABORT_KILL_MS = 5_000;
+
+/**
+ * Stop a brain's process: SIGTERM, then SIGKILL if it hasn't gone after a few seconds. Resolves once it has exited, so
+ * the next process doesn't open the same session beside it. Only this process: a brain's own tool subprocesses are
+ * its to clean up (they may be things it started on purpose).
+ */
+export function terminate(proc: ChildProcess): Promise<void> {
+  return new Promise((resolve) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
+    const kill = setTimeout(() => proc.kill("SIGKILL"), ABORT_KILL_MS);
+    const giveUp = setTimeout(() => done(), ABORT_KILL_MS + 2_000); // don't hold the next turn if even that didn't take
+    kill.unref();
+    giveUp.unref();
+    const done = () => {
+      clearTimeout(kill);
+      clearTimeout(giveUp);
+      resolve();
+    };
+    proc.once("exit", done);
+    proc.kill("SIGTERM");
+  });
 }
 
 export interface ClaudeCodeOptions {
@@ -19,6 +45,7 @@ export interface ClaudeCodeOptions {
   mcpBridge: string; // path to bin/mcp-bridge.mjs
   hqApi: string;
   hqToken: string;
+  garthKeyFile?: string; // where the bridge key is (secrets.ts): unlocks the Spotify and Signal tools
   channelId: string; // tool calls from this session are attributed to this channel
 }
 
@@ -39,12 +66,14 @@ export class ClaudeCodeBrain {
   private current: Turn | null = null;
   private stderr = "";
   private sessionId?: string;
+  private dying?: Promise<void>; // an aborted process still on its way out
 
   constructor(private opts: ClaudeCodeOptions) {
     this.sessionId = opts.sessionId;
   }
 
   async turn(text: string, sink: Sink): Promise<void> {
+    await this.dying;
     try {
       await this.once(text, sink);
     } catch (e) {
@@ -73,6 +102,21 @@ export class ClaudeCodeBrain {
     p.kill("SIGTERM");
   }
 
+  /**
+   * Give up on the current turn: its process goes and the turn rejects now, whatever the process does. The error
+   * carries no beforeInit, so turn() doesn't take it for a stale session and run the message again. The next turn
+   * starts a new process with --resume.
+   */
+  abort(reason: string) {
+    const p = this.proc;
+    this.proc = null;
+    if (p) {
+      p.removeAllListeners("close");
+      this.dying = terminate(p);
+    }
+    this.fail(new Error(reason));
+  }
+
   private once(text: string, sink: Sink): Promise<void> {
     this.ensure();
     return new Promise((resolve, reject) => {
@@ -86,7 +130,7 @@ export class ClaudeCodeBrain {
     const env = process.env;
     const mcp = {
       mcpServers: {
-        hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId } },
+        hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId, HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" } },
       },
     };
     const allowed = (env.GARTH_ALLOWED_TOOLS ?? "mcp__hq Bash Read Edit Write Glob Grep WebSearch WebFetch").split(/[\s,]+/).filter(Boolean);
@@ -109,7 +153,8 @@ export class ClaudeCodeBrain {
     this.proc = proc;
     proc.stderr!.on("data", (d) => (this.stderr = (this.stderr + d.toString()).slice(-4000)));
     readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.proc === proc && this.onLine(l));
-    proc.on("error", (e) => this.fail(new Error(`could not start Claude Code: ${e.message}`)));
+    proc.stdin!.on("error", () => {}); // a write racing its exit (EPIPE) is the close handler's to report, not a crash
+    proc.on("error", (e) => this.proc === proc && this.fail(new Error(`could not start Claude Code: ${e.message}`)));
     proc.on("close", (code) => {
       if (this.proc === proc) this.proc = null;
       if (this.current) {
@@ -139,6 +184,7 @@ export class ClaudeCodeBrain {
       this.opts.onSession(j.session_id);
     }
     if (j.type === "system" && j.subtype === "init" && t) t.sawInit = true;
+    t?.sink.alive(); // every line counts: tool results, thinking, and sub-agents working under a silent Task call
     if (!t || j.parent_tool_use_id) return; // sub-agent chatter stays out of G.A.R.T.H.'s voice
 
     if (j.type === "stream_event") {
@@ -170,7 +216,7 @@ export function describe(name: string, input: Record<string, any>, cwd: string):
   const rel = (p?: string) => (p ? path.relative(cwd, p) || p : "");
   if (name.startsWith("mcp__hq__")) {
     const tool = name.slice(9);
-    const hint = input.title ?? input.question ?? input.cmd ?? input.path ?? input.taskId ?? "";
+    const hint = input.title ?? input.question ?? input.note ?? input.cmd ?? input.path ?? input.taskId ?? "";
     return `${tool.replace(/_/g, " ")}${hint ? ": " + String(hint).slice(0, 70) : ""}`;
   }
   switch (name) {

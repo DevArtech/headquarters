@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import readline from "node:readline";
 import { cleanEnv } from "@hq/outpost";
-import { describe, type Sink } from "./garth-cc.js";
+import { describe, terminate, type Sink } from "./garth-cc.js";
 
 export interface CodexOptions {
   cwd: string; // the Headquarters repo: G.A.R.T.H. can read and modify it
@@ -12,6 +12,7 @@ export interface CodexOptions {
   mcpBridge: string; // path to bin/mcp-bridge.mjs
   hqApi: string;
   hqToken: string;
+  garthKeyFile?: string; // where the bridge key is (secrets.ts): unlocks the Spotify and Signal tools
   channelId?: string; // tool calls from this thread are attributed to this channel
 }
 
@@ -40,12 +41,14 @@ export class CodexBrain {
   private stderr = "";
   private threadId?: string;
   private loaded?: string; // thread live in the current process
+  private dying?: Promise<void>; // an aborted process still on its way out
 
   constructor(private opts: CodexOptions) {
     this.threadId = opts.threadId;
   }
 
   async turn(text: string, sink: Sink): Promise<void> {
+    await this.dying;
     const threadId = await this.thread();
     const env = process.env;
     return new Promise((resolve, reject) => {
@@ -67,6 +70,15 @@ export class CodexBrain {
   stop() {
     this.proc?.kill("SIGTERM");
     this.proc = null;
+    this.close(new Error("Codex was stopped"));
+  }
+
+  /** Give up on the current turn: its process goes and the turn rejects now. The next turn starts a new process and thread/resume. */
+  abort(reason: string) {
+    const p = this.proc;
+    this.proc = null;
+    if (p) this.dying = terminate(p);
+    this.close(new Error(reason));
   }
 
   private get model() {
@@ -91,7 +103,7 @@ export class CodexBrain {
         "mcp_servers.hq": {
           command: process.execPath,
           args: [this.opts.mcpBridge],
-          env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "" },
+          env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" },
           default_tools_approval_mode: "approve",
           tool_timeout_sec: 600,
         },
@@ -119,10 +131,13 @@ export class CodexBrain {
     const proc = spawn(process.env.GARTH_CODEX_BIN ?? "codex", args, { cwd: this.opts.cwd, env: cleanEnv(), stdio: ["pipe", "pipe", "pipe"] });
     this.proc = proc;
     proc.stderr!.on("data", (d) => (this.stderr = (this.stderr + d.toString()).slice(-4000)));
-    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.onLine(l));
-    proc.on("error", (e) => this.close(new Error(`could not start Codex: ${e.message}`)));
+    // once replaced, an old process's lines and exit say nothing about the new one, which may be mid-turn on the same thread
+    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.proc === proc && this.onLine(l));
+    proc.stdin!.on("error", () => {}); // a write racing its exit (EPIPE) is the close handler's to report, not a crash
+    proc.on("error", (e) => this.proc === proc && this.close(new Error(`could not start Codex: ${e.message}`)));
     proc.on("close", (code) => {
-      if (this.proc === proc) this.proc = null;
+      if (this.proc !== proc) return;
+      this.proc = null;
       this.close(new Error(`Codex exited (${code})${this.stderr ? ": " + this.stderr.trim().split("\n").slice(-3).join(" ") : ""}`));
     });
     this.ready = (async () => {
@@ -142,6 +157,8 @@ export class CodexBrain {
   private request(method: string, params: unknown): Promise<any> {
     const id = ++this.rpc;
     return new Promise((resolve, reject) => {
+      // no process, no answer, ever: thread/resume's fallback to thread/start lands here when the process dies under it
+      if (!this.proc) return reject(new Error("Codex isn't running"));
       this.pending.set(id, { resolve, reject });
       this.send({ id, method, params });
     });
@@ -179,6 +196,7 @@ export class CodexBrain {
     }
     const t = this.current;
     const ev: Json = j.params ?? {};
+    if (t && ev.threadId) t.sink.alive(); // any thread's progress counts, sub-agents' included; account-wide notices don't
     if (!t || ev.threadId !== t.threadId) return; // sub-agent threads stay out of G.A.R.T.H.'s voice
 
     switch (j.method) {

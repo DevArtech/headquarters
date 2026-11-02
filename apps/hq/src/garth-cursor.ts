@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { cleanEnv } from "@hq/outpost";
-import { describe, type Sink } from "./garth-cc.js";
+import { describe, terminate, type Sink } from "./garth-cc.js";
 
 export interface CursorOptions {
   cwd: string; // the Headquarters repo: G.A.R.T.H. can read and modify it
@@ -16,6 +16,7 @@ export interface CursorOptions {
   mcpBridge: string; // path to bin/mcp-bridge.mjs
   hqApi: string;
   hqToken: string;
+  garthKeyFile?: string; // where the bridge key is (secrets.ts): unlocks the Spotify and Signal tools
   channelId?: string; // tool calls from this agent are attributed to this channel
 }
 
@@ -42,19 +43,24 @@ export class CursorBrain {
   private current: Turn | null = null;
   private stderr = "";
   private agentId?: string;
+  private dying?: Promise<void>; // an aborted worker still on its way out
+  private unbriefed = false; // a new agent hasn't finished a run with the persona yet: an aborted first run may not have kept it
 
   constructor(private opts: CursorOptions) {
     this.agentId = opts.agentId;
   }
 
   async turn(text: string, sink: Sink): Promise<void> {
+    await this.dying;
     const open = await this.ensure();
     const t: Turn = { sink, said: "" };
     this.current = t;
     try {
-      const brief = open.fresh ? `[instructions]\n${this.opts.systemPrompt}\n[end instructions]\n\n` : "";
+      if (open.fresh) this.unbriefed = true;
       open.fresh = false;
+      const brief = this.unbriefed ? `[instructions]\n${this.opts.systemPrompt}\n[end instructions]\n\n` : "";
       const res = await this.request("send", { text: brief + text });
+      this.unbriefed = false;
       this.flush(t);
       if (res.status !== "finished") throw new Error(res.error ?? `Cursor run ${res.status}`);
     } finally {
@@ -70,6 +76,15 @@ export class CursorBrain {
   stop() {
     this.proc?.kill("SIGTERM");
     this.proc = null;
+    this.close(new Error("the Cursor worker was stopped"));
+  }
+
+  /** Give up on the current turn: the worker goes and its send rejects now. The next turn starts a new worker and Agent.resume. */
+  abort(reason: string) {
+    const p = this.proc;
+    this.proc = null;
+    if (p) this.dying = terminate(p);
+    this.close(new Error(reason));
   }
 
   private ensure() {
@@ -78,14 +93,17 @@ export class CursorBrain {
     const proc = spawn(process.execPath, [this.opts.worker], { cwd: this.opts.cwd, env: cleanEnv(), stdio: ["pipe", "pipe", "pipe"] });
     this.proc = proc;
     proc.stderr!.on("data", (d) => (this.stderr = (this.stderr + d.toString()).slice(-4000)));
-    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.onLine(l));
-    proc.on("error", (e) => this.close(new Error(`could not start the Cursor worker: ${e.message}`)));
+    // once replaced, an old worker's lines and exit say nothing about the new one, which may be mid-turn on the same agent
+    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.proc === proc && this.onLine(l));
+    proc.stdin!.on("error", () => {}); // a write racing its exit (EPIPE) is the close handler's to report, not a crash
+    proc.on("error", (e) => this.proc === proc && this.close(new Error(`could not start the Cursor worker: ${e.message}`)));
     proc.on("close", (code) => {
-      if (this.proc === proc) this.proc = null;
+      if (this.proc !== proc) return;
+      this.proc = null;
       this.close(new Error(`Cursor worker exited (${code})${this.stderr ? ": " + this.stderr.trim().split("\n").slice(-3).join(" ") : ""}`));
     });
     const mcpServers = {
-      hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "" } },
+      hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" } },
     };
     this.ready = this.request("open", { agentId: this.agentId, model: this.opts.model ?? process.env.GARTH_CURSOR_MODEL ?? "default", cwd: this.opts.cwd, mcpServers }).then(
       (res: { agentId: string; resumed: boolean }) => {
@@ -103,6 +121,7 @@ export class CursorBrain {
   private request(op: string, params: Json): Promise<any> {
     const id = ++this.rpc;
     return new Promise((resolve, reject) => {
+      if (!this.proc) return reject(new Error("the Cursor worker isn't running")); // no process, no answer, ever
       this.pending.set(id, { resolve, reject });
       this.proc?.stdin?.write(JSON.stringify({ id, op, ...params }) + "\n");
     });
@@ -136,6 +155,7 @@ export class CursorBrain {
     }
     const t = this.current;
     if (!t) return;
+    t.sink.alive(); // the worker also sends a bare "alive" for tool results, thinking and sub-agents
     if (j.event === "delta" && j.text) {
       t.said += j.text;
       t.sink.delta(j.text);

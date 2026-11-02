@@ -1,4 +1,6 @@
-import { BRAIN_NAME, GarthBrainKind, type Settings } from "@hq/protocol";
+import { BRAIN_NAME, GarthBrainKind, PushLevel, type Settings } from "@hq/protocol";
+import { validHhmm } from "./push.js";
+import { CALL_LIMITS } from "./twilio.js";
 import { setVoice, voiceConfig } from "./voice.js";
 import type { World } from "./world.js";
 
@@ -12,6 +14,9 @@ export type SettingsPatch = {
   voice?: string | null;
   voiceSpeed?: number | null;
   voiceOn?: boolean;
+  pushEnabled?: boolean | null;
+  pushLevels?: PushLevel[] | null;
+  quietHours?: { start: string; end: string } | null;
 };
 
 /**
@@ -43,6 +48,25 @@ export async function updateSettings(world: World, patch: SettingsPatch): Promis
     next.startupChannel = v;
   }
   if (patch.voiceOn !== undefined) next.voiceOn = !!patch.voiceOn;
+  // phone notifications (push.ts)
+  if (patch.pushEnabled !== undefined) patch.pushEnabled === null ? delete next.pushEnabled : (next.pushEnabled = !!patch.pushEnabled);
+  if (patch.pushLevels !== undefined) {
+    if (patch.pushLevels === null) delete next.pushLevels;
+    else {
+      if (!Array.isArray(patch.pushLevels) || patch.pushLevels.some((l) => !PushLevel.safeParse(l).success))
+        throw new Error(`pushLevels must be a list of: ${PushLevel.options.join(", ")}`);
+      next.pushLevels = [...new Set(patch.pushLevels)];
+    }
+  }
+  if (patch.quietHours !== undefined) {
+    if (patch.quietHours === null) delete next.quietHours;
+    else {
+      const { start, end } = patch.quietHours ?? ({} as { start?: string; end?: string });
+      if (typeof start !== "string" || typeof end !== "string" || !validHhmm(start) || !validHhmm(end))
+        throw new Error('quietHours must be { start: "HH:MM", end: "HH:MM" } in local 24-hour time (or null for none)');
+      next.quietHours = { start: start.trim().padStart(5, "0"), end: end.trim().padStart(5, "0") };
+    }
+  }
   if (patch.voice !== undefined || patch.voiceSpeed !== undefined) {
     const now = await setVoice({
       voice: patch.voice === null ? process.env.GARTH_VOICE ?? "am_michael" : patch.voice ?? undefined,
@@ -56,6 +80,30 @@ export async function updateSettings(world: World, patch: SettingsPatch): Promis
   if (next.brain !== world.settings.brain || next.model !== world.settings.model) {
     for (const c of world.channels.values()) c.brain ??= world.brainOf(c);
   }
+  world.settings = next;
+  world.changed();
+  return next;
+}
+
+/** The settings that decide when G.A.R.T.H. may ring the operator. null clears one back to its default. */
+export type CallSettingsPatch = { callOnFailure?: boolean | null; callMinIntervalMinutes?: number | null; callsPerDay?: number | null };
+
+/**
+ * Separate from updateSettings on purpose. POST /api/settings hands its body to that, and HQ_TOKEN, which every outpost
+ * holds, opens that route, so these keys mean nothing there. Only update_settings in an operator's own turn gets here.
+ */
+export function updateCallSettings(world: World, patch: CallSettingsPatch): Settings {
+  const next: Settings = { ...world.settings };
+  if (patch.callOnFailure !== undefined) {
+    if (patch.callOnFailure !== null && typeof patch.callOnFailure !== "boolean") throw new Error("callOnFailure must be true or false (or null for the default, false)");
+    patch.callOnFailure === null ? delete next.callOnFailure : (next.callOnFailure = patch.callOnFailure);
+  }
+  const whole = (v: number, l: { min: number; max: number }, what: string) => {
+    if (!Number.isInteger(v) || v < l.min || v > l.max) throw new Error(`${what} must be a whole number from ${l.min} to ${l.max}`);
+    return v;
+  };
+  if (patch.callMinIntervalMinutes !== undefined) patch.callMinIntervalMinutes === null ? delete next.callMinIntervalMinutes : (next.callMinIntervalMinutes = whole(patch.callMinIntervalMinutes, CALL_LIMITS.minIntervalMinutes, "callMinIntervalMinutes"));
+  if (patch.callsPerDay !== undefined) patch.callsPerDay === null ? delete next.callsPerDay : (next.callsPerDay = whole(patch.callsPerDay, CALL_LIMITS.perDay, "callsPerDay"));
   world.settings = next;
   world.changed();
   return next;

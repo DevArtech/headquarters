@@ -19,6 +19,7 @@ const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 process.on("unhandledRejection", (reason) => process.stderr.write(`[cursor-worker] unhandled rejection: ${reason?.stack ?? reason}\n`));
 
 let agent = null;
+let lastAlive = 0;
 
 async function handle({ id, op, ...p }) {
   switch (op) {
@@ -40,6 +41,11 @@ async function handle({ id, op, ...p }) {
           // nested Task (sub-agent) updates arrive as tool-call-delta and stay out of G.A.R.T.H.'s voice
           if (u.type === "text-delta") send({ event: "delta", text: u.text });
           else if (u.type === "tool-call-started") send({ event: "tool", tool: u.toolCall });
+          // tool results, thinking, sub-agents: not spoken, but they show the run is moving (HQ's stall watchdog)
+          else if (Date.now() - lastAlive >= 1000) {
+            lastAlive = Date.now();
+            send({ event: "alive" });
+          }
         },
       });
       const result = await run.wait();

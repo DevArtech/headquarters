@@ -2,8 +2,11 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notification, Outpost, Settings, Snapshot, Surface, Task } from "@hq/protocol";
-import { newId } from "@hq/protocol";
+import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notification, Outpost, Schedule, Settings, Snapshot, Surface, Task } from "@hq/protocol";
+import type { TaskEvent } from "@hq/protocol";
+import { Outpost as OutpostSchema, newId } from "@hq/protocol";
+import { ARCHIVE_AFTER, archiveTasks, capNotifications, dailyBackup, localDay, preMigrationBackup } from "./data-retention.js";
+import { MAX_EVENTS, TAIL_EVENTS, TaskLog, fsyncDir, isTerminal, rememberTerminal, terminalKey, type StoredTask } from "./task-log.js";
 
 export interface BrainChoice {
   kind: GarthBrainKind;
@@ -26,10 +29,61 @@ export interface Channel {
   state: GarthState;
 }
 
+/** A G.A.R.T.H. turn waiting behind its channel's current one ([event], [scheduled], operator messages…). */
+export interface PendingTurn {
+  text: string;
+  cause?: { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean };
+  ts: number;
+  notice?: boolean; // HQ's own report of a stopped or interrupted turn: if this one goes the same way, it isn't reported in turn
+}
+
+/** A browser that asked for phone notifications (push.ts). */
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  deviceLabel: string;
+  createdAt: number;
+}
+
+/** HQ's Web Push state: its VAPID key pair (unless .env sets one) and the subscribed browsers. */
+export interface PushState {
+  vapid?: { publicKey: string; privateKey: string };
+  subscriptions: PushSubscriptionRecord[];
+}
+
+/**
+ * How world.notify() treats the phone. push: true forces a push (pushEnabled off and quiet hours still win),
+ * false suppresses it; unset decides from the level and settings. reminder: it comes from a scheduled reminder.
+ */
+export interface NotifyOptions {
+  push?: boolean;
+  reminder?: boolean;
+}
+
 const MAX_TRANSCRIPT = 2000; // kept per channel (searchable); the UI receives the most recent slice
 const UI_TRANSCRIPT = 150;
 const MAX_SURFACES = 4; // open panels per channel; showing another closes the oldest
+const UI_EVENTS = 10; // events per task in UI snapshots; the inspector fetches the rest (GET /api/tasks/:id/events)
+const SAVE_DELAY = 250; // a lone change is saved this soon
+const SAVE_EVERY = 1500; // and a burst of changes at most this often
+const HOUSEKEEPING_EVERY = 60 * 60_000; // old tasks to the archive, read notifications capped
+const ENDED_TASK = new Set<Task["status"]>(["done", "failed", "cancelled"]);
+const MAX_CLIENT_MESSAGE_IDS = 200; // operator messages remembered for dedupe, newest kept
 export const DEFAULT_CHANNEL = "general";
+/**
+ * The HQ machine's own outpost. Normally its own process next to HQ (`pnpm dev` / `pnpm start`), so its agents
+ * outlive HQ restarts like any remote outpost's; with HQ_EMBED_OUTPOST it runs inside HQ and they die with HQ.
+ */
+export const LOCAL_OUTPOST = "hq-local";
+/** The operator's phone on the graph and in fleet_status (phone.ts). Reserved: it is not an outpost and has no harnesses, tasks, exec or files. */
+export const PHONE_DEVICE_ID = "hq-phone";
+/** Panels with an id starting with this stay in memory only, never in hq.json (the phone's one-time pairing command). */
+export const PRIVATE_SURFACE_PREFIX = "ui_private_";
+/** Offline outposts not seen for this long are forgotten (fleet_status and the graph would otherwise fill with old machines). */
+const OUTPOST_MEMORY = 30 * 24 * 60 * 60_000;
+
+/** An outpost as hq.json remembers it: what it said in its last hello, without live state or HQ's refusal flags. */
+type RememberedOutpost = Omit<Outpost, "status" | "load" | "authRejected" | "authRejectedAt" | "usingPreviousToken">;
 
 interface Persisted {
   tasks: Task[];
@@ -37,7 +91,14 @@ interface Persisted {
   channels?: Array<Omit<Channel, "state">>;
   lastTurnChannel?: string;
   speaker?: string;
+  lastSeen?: number;
   settings?: Settings;
+  schedules?: Schedule[]; // absent in files from before schedules.ts
+  pendingTurns?: Record<string, PendingTurn[]>; // G.A.R.T.H.'s queued turns per channel; absent in older files
+  inFlightTurns?: Record<string, PendingTurn>; // the turn each channel was running; absent in older files and when none was
+  outposts?: RememberedOutpost[]; // remote outposts HQ has seen, restored as offline; absent in older files
+  push?: PushState; // Web Push keys and subscriptions (push.ts); absent in older files
+  clientMessageIds?: string[]; // operator messages already accepted, oldest first; absent in older files
   // older formats, migrated
   brainDefault?: BrainChoice;
   voice?: { voice: string; speed: number };
@@ -53,10 +114,14 @@ interface Persisted {
 export class World extends EventEmitter {
   hq = { id: "hq", name: os.hostname(), startedAt: Date.now() };
   outposts = new Map<string, Outpost>();
+  /** The paired phone as the graph shows it (phone.ts). Not in `outposts`, so nothing there applies to it, and it is never saved. */
+  phoneDevice?: Outpost;
   agents = new Map<string, Agent>();
   tasks = new Map<string, Task>();
   notifications: Notification[] = [];
   channels = new Map<string, Channel>();
+  /** G.A.R.T.H.'s reminders and recurring work (schedules.ts). */
+  schedules = new Map<string, Schedule>();
   /** Channel whose turn ended most recently: where restart / typecheck reports go. */
   lastTurnChannel?: string;
   /**
@@ -64,10 +129,26 @@ export class World extends EventEmitter {
    * would otherwise speak each reply, so the voice repeats once per tab.
    */
   speaker?: string;
+  /** When the operator last had a page open (kept fresh while one is): the briefing on their next visit covers what happened since. */
+  lastSeen?: number;
   /** Brains installed on this machine, preferred first (set by G.A.R.T.H. at boot). */
   brains: GarthBrainKind[] = [];
   /** Operator settings: defaults for new channels and page loads (see settings.ts). */
   settings: Settings = { startupChannel: "last", voiceOn: true };
+  /**
+   * G.A.R.T.H.'s queued turns per channel, oldest first (garth.ts owns them). Saved in hq.json so a restart
+   * doesn't lose them; G.A.R.T.H. replays them at boot.
+   */
+  pendingTurns = new Map<string, PendingTurn[]>();
+  /**
+   * The turn each channel is running right now. Still here at boot means HQ died under it (a crash or a forced kill; a
+   * drained restart has none): G.A.R.T.H. reports it rather than replaying it, since it may have had side effects.
+   */
+  inFlightTurns = new Map<string, PendingTurn>();
+  /** Web Push: the VAPID key pair HQ generated and the browsers subscribed to phone notifications (push.ts). Never in snapshots. */
+  push: PushState = { subscriptions: [] };
+  /** Client ids of operator messages already accepted, oldest first, so a resend from a page's outbox can't start a second turn. Never in snapshots. */
+  private clientMessageIds = new Set<string>();
 
   /** Brain for channels without their own choice: the settings default, if any. */
   get brainDefault(): BrainChoice | undefined {
@@ -76,17 +157,35 @@ export class World extends EventEmitter {
 
   private file: string;
   private saveTimer: NodeJS.Timeout | null = null;
+  private savedAt = 0;
+  private dataDir: string;
+  /** Each task's events on disk (task-log.ts). Memory and hq.json keep the last few. */
+  private log: TaskLog;
+  private backupDay?: string; // the day of the last daily backup this process knows of
+  /** Tasks whose events couldn't be moved to their files at boot: they keep the whole list here and in hq.json, as before, until the next boot tries again. */
+  private inHqJson = new Set<string>();
+  /** Per task: results and errors found on file that hq.json never saw settle it (a crash between the two). A re-send of one still counts, but isn't written twice. */
+  private unsettled = new Map<string, Set<string>>();
 
-  constructor(dataDir: string) {
+  /** opts.embeddedOutpost: this HQ runs hq-local in its own process, so hq-local agents from before it booted are dead. */
+  constructor(dataDir: string, opts: { embeddedOutpost?: boolean } = {}) {
     super();
     this.file = path.join(dataDir, "hq.json");
+    this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
-    const p = readState(this.file);
+    this.log = new TaskLog(dataDir);
+    const { state: p, from } = readState(this.file);
     if (p) {
       try {
         for (const t of p.tasks ?? []) {
-          // anything that was running when HQ died is unknown now
-          if (t.status === "running" || t.status === "queued") t.status = "failed", (t.error = "HQ restarted");
+          if (!Array.isArray(t.events)) t.events = [];
+          // anything that was running when HQ died: with the outpost embedded in HQ its agent died with HQ; on any
+          // other outpost (the standalone hq-local included) it may still be going, so it waits for that outpost to
+          // report back (Tasks settles it)
+          if (t.status === "running" || t.status === "queued" || t.status === "reconnecting") {
+            if (t.outpostId === LOCAL_OUTPOST && opts.embeddedOutpost) t.status = "failed", (t.error = "HQ restarted"), delete t.reconnectingSince, (t.updatedAt = Date.now());
+            else if (t.status !== "reconnecting") t.status = "reconnecting", (t.reconnectingSince = Date.now()), (t.updatedAt = Date.now());
+          }
           this.tasks.set(t.id, t);
         }
         this.notifications = p.notifications ?? [];
@@ -100,6 +199,26 @@ export class World extends EventEmitter {
         }
         this.lastTurnChannel = p.lastTurnChannel;
         this.speaker = p.speaker;
+        this.lastSeen = p.lastSeen;
+        // remembered remote outposts start offline until they say hello again (which replaces the record). The
+        // local one (hq-local, embedded or standalone) is never stored: it says hello moments after boot.
+        for (const r of p.outposts ?? []) {
+          const o = OutpostSchema.safeParse({ ...r, status: "offline" });
+          if (!o.success || o.data.embedded || o.data.id === LOCAL_OUTPOST) continue;
+          const { load: _l, authRejected: _r, authRejectedAt: _ra, usingPreviousToken: _p, ...rest } = o.data;
+          this.outposts.set(rest.id, rest);
+        }
+        if (p.push) {
+          const subs = Array.isArray(p.push.subscriptions) ? p.push.subscriptions.filter((x) => x?.endpoint && x.keys?.p256dh && x.keys.auth) : [];
+          this.push = { ...(p.push.vapid?.publicKey && p.push.vapid.privateKey ? { vapid: p.push.vapid } : {}), subscriptions: subs };
+        }
+        if (Array.isArray(p.clientMessageIds)) this.clientMessageIds = new Set(p.clientMessageIds.filter((x) => typeof x === "string").slice(-MAX_CLIENT_MESSAGE_IDS));
+        for (const s of p.schedules ?? []) if (s?.id && Number.isFinite(s.nextAt)) this.schedules.set(s.id, s);
+        for (const [id, list] of Object.entries(p.pendingTurns ?? {})) {
+          const turns = Array.isArray(list) ? list.filter((t) => typeof t?.text === "string") : [];
+          if (turns.length) this.pendingTurns.set(id, turns);
+        }
+        for (const [id, t] of Object.entries(p.inFlightTurns ?? {})) if (typeof t?.text === "string") this.inFlightTurns.set(id, t);
         this.settings = {
           ...this.settings,
           ...(p.brainDefault ? { brain: p.brainDefault.kind, model: p.brainDefault.model } : {}),
@@ -114,6 +233,165 @@ export class World extends EventEmitter {
       const now = Date.now();
       this.channels.set(DEFAULT_CHANNEL, { id: DEFAULT_CHANNEL, name: "General", createdAt: now, updatedAt: now, transcript: [], state: "idle" });
     }
+    this.pruneOutposts();
+    setInterval(() => this.pruneOutposts(), 60 * 60_000).unref();
+    this.settleStorage(from);
+    setInterval(() => this.housekeeping(), HOUSEKEEPING_EVERY).unref();
+  }
+
+  /** Boot: bring task events and hq.json into line, whatever the last run left. Order matters; see migrateEvents. */
+  private settleStorage(source?: string) {
+    const sizeBefore = source ? fs.statSync(source).size : 0;
+    const moved = this.migrateEvents(source);
+    const save = this.housekeeping() || moved;
+    for (const t of this.tasks.values()) {
+      if (this.inHqJson.has(t.id)) continue;
+      try {
+        const keys = this.log.reconcile(t);
+        if (keys.length) this.unsettled.set(t.id, new Set(keys));
+      } catch (e) {
+        console.error(`[world] could not check the event file of task ${t.id}:`, (e as Error).message);
+      }
+    }
+    if (save) this.saveNow();
+    if (moved && fs.existsSync(this.file)) console.log(`[world] hq.json went from ${Math.round(sizeBefore / 1024)} KB to ${Math.round(fs.statSync(this.file).size / 1024)} KB`);
+  }
+
+  /**
+   * One-time move of events out of hq.json, for tasks still in the old format: a dated backup first, then every event
+   * file written and synced, and only then are the tasks trimmed in memory, for the caller to save. A crash anywhere
+   * leaves the full lists in hq.json, and the next boot finds what already reached the files (TaskLog.adopt). A task that
+   * can't be moved stays as it was. Returns whether anything changed.
+   */
+  private migrateEvents(source?: string): boolean {
+    const tasks: StoredTask[] = [...this.tasks.values()].filter((t) => t.eventCount === undefined || t.events.length > TAIL_EVENTS);
+    if (!tasks.length) return false;
+    const keep = (t: StoredTask) => {
+      this.inHqJson.add(t.id);
+      delete t.eventCount;
+    };
+    const held = tasks.filter((t) => t.events.length > TAIL_EVENTS);
+    const moved: Array<[StoredTask, ReturnType<TaskLog["adopt"]>]> = [];
+    let backup = "";
+    try {
+      if (held.length && source) backup = preMigrationBackup(source, path.join(this.dataDir, "backups"));
+      for (const t of tasks) {
+        try {
+          moved.push([t, this.log.adopt(t)]);
+        } catch (e) {
+          console.error(`[world] could not move the events of task ${t.id} to their file:`, (e as Error).message);
+          keep(t);
+        }
+      }
+      fsyncDir(this.log.dir);
+    } catch (e) {
+      console.error("[world] could not back up hq.json or sync the event files, so task events stay in hq.json for now:", (e as Error).message);
+      moved.length = 0;
+      for (const t of tasks) keep(t);
+    }
+    if (this.inHqJson.size) this.notify({ level: "error", title: "Task events could not be moved out of hq.json", body: `${this.inHqJson.size} task(s) keep their events in hq.json until the next start tries again. Nothing was lost; the log has the reason.` });
+    for (const [t, r] of moved) {
+      t.events = r.events;
+      t.eventCount = r.eventCount;
+      t.terminals = [];
+      for (const k of r.terminals) rememberTerminal(t, k);
+    }
+    if (moved.length) console.log(`[world] moved the events of ${moved.length} task(s) from hq.json to ${path.basename(this.dataDir)}/tasks${backup ? `; backup of hq.json: ${path.relative(this.dataDir, backup)}` : ""}`);
+    return moved.length > 0;
+  }
+
+  /** Boot and hourly: tasks ended over 30 days ago go to the archive, and read notifications are capped. Never throws. Returns whether anything changed. */
+  housekeeping(now = Date.now()): boolean {
+    let changed = capNotifications(this.notifications) > 0;
+    try {
+      const old = [...this.tasks.values()].filter((t) => ENDED_TASK.has(t.status) && now - t.updatedAt > ARCHIVE_AFTER && !this.inHqJson.has(t.id) && !this.log.busy(t.id));
+      if (old.length) {
+        archiveTasks(old, this.dataDir, this.log);
+        for (const t of old) this.tasks.delete(t.id), this.unsettled.delete(t.id);
+        console.log(`[world] archived ${old.length} task(s) that ended over 30 days ago`);
+        changed = true;
+      }
+    } catch (e) {
+      console.error("[world] could not archive old tasks:", (e as Error).message);
+    }
+    if (changed) this.changed();
+    return changed;
+  }
+
+  /** Whether this is a result or error the task already has: an outpost re-sends one it can't be sure arrived. */
+  isRepeatedTerminal(task: StoredTask, event: TaskEvent): boolean {
+    if (!isTerminal(event)) return false;
+    const key = terminalKey(event);
+    if (this.unsettled.get(task.id)?.has(key)) return false;
+    return !!task.terminals?.includes(key) || task.events.some((e) => e.ts === event.ts && e.type === event.type);
+  }
+
+  /** The one place a task gains an event: on its way to the task's file, and into the short list memory and hq.json keep. */
+  addEvent(task: StoredTask, event: TaskEvent) {
+    if (isTerminal(event)) {
+      const key = terminalKey(event);
+      rememberTerminal(task, key);
+      const unsettled = this.unsettled.get(task.id);
+      if (unsettled?.delete(key)) {
+        if (!unsettled.size) this.unsettled.delete(task.id);
+        return; // on file and in the tail already, from before the crash
+      }
+    }
+    if (this.inHqJson.has(task.id)) {
+      task.events.push(event);
+      if (task.events.length > MAX_EVENTS) task.events.splice(0, task.events.length - MAX_EVENTS);
+      return;
+    }
+    if (task.eventCount === undefined) {
+      task.eventCount = 0;
+      for (const e of task.events) this.log.append(task.id, task.eventCount++, e);
+    }
+    this.log.append(task.id, task.eventCount++, event);
+    task.events.push(event);
+    if (task.events.length > TAIL_EVENTS) task.events.splice(0, task.events.length - TAIL_EVENTS);
+  }
+
+  /** A task's whole event list, up to MAX_EVENTS, oldest first. Only recent ones if its file is missing (a boot check's copy). */
+  async taskEvents(task: Task): Promise<TaskEvent[]> {
+    if (this.inHqJson.has(task.id) || task.eventCount === undefined) return task.events.slice(-MAX_EVENTS);
+    const recs = await this.log.read(task.id);
+    const byN = new Map(recs.map((r) => [r.n, r.e]));
+    const first = task.eventCount - task.events.length;
+    task.events.forEach((e, i) => byN.set(first + i, e)); // a batch that could not be written yet
+    return [...byN.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e).slice(-MAX_EVENTS);
+  }
+
+  /** A task as anything outside HQ sees it: without what only dedupe needs, and counting the events it can actually return. */
+  taskView(task: StoredTask): Task {
+    const { terminals: _t, ...rest } = task;
+    return { ...rest, eventCount: Math.min(task.eventCount ?? task.events.length, MAX_EVENTS) };
+  }
+
+  /** Forget offline remote outposts not seen for OUTPOST_MEMORY. Returns the ids dropped. */
+  pruneOutposts(now = Date.now()): string[] {
+    const gone = [...this.outposts.values()].filter((o) => o.status !== "online" && !o.embedded && o.id !== LOCAL_OUTPOST && now - o.lastSeen > OUTPOST_MEMORY);
+    for (const o of gone) this.dropOutpost(o.id);
+    if (gone.length) {
+      console.log(`[world] forgot outposts not seen for 30 days: ${gone.map((o) => `${o.name} (${o.id})`).join(", ")}`);
+      this.changed();
+    }
+    return gone.map((o) => o.id);
+  }
+
+  /** Forget a remembered outpost now (G.A.R.T.H.'s forget_outpost). Refuses the embedded outpost and online ones. */
+  forgetOutpost(id: string): Outpost {
+    const o = this.outposts.get(id);
+    if (!o) throw new Error(`no outpost ${id}; see fleet_status`);
+    if (o.embedded || id === LOCAL_OUTPOST) throw new Error("refusing: that is HQ's own local outpost");
+    if (o.status === "online") throw new Error(`refusing: ${o.name} is online (it would reappear at once); forget it once it is offline`);
+    this.dropOutpost(id);
+    this.changed();
+    return o;
+  }
+
+  private dropOutpost(id: string) {
+    this.outposts.delete(id);
+    for (const [aid, a] of this.agents) if (a.outpostId === id) this.agents.delete(aid);
   }
 
   /** Overall G.A.R.T.H. state: a pending decision wins, then any channel speaking or thinking. */
@@ -131,10 +409,14 @@ export class World extends EventEmitter {
   snapshot(): Snapshot {
     return {
       hq: this.hq,
-      outposts: [...this.outposts.values()],
+      outposts: [...this.outposts.values(), ...(this.phoneDevice ? [this.phoneDevice] : [])],
       agents: [...this.agents.values()],
-      tasks: [...this.tasks.values()].sort((a, b) => b.createdAt - a.createdAt),
-      notifications: [...this.notifications].sort((a, b) => b.ts - a.ts).slice(0, 200),
+      // only each task's latest events: the full lists (up to 500 apiece) are on file, for G.A.R.T.H. and the inspector's fetch
+      tasks: [...this.tasks.values()]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((t) => ({ ...this.taskView(t), events: t.events.slice(-UI_EVENTS) })),
+      // the latest, and any older decision still waiting: it is what the orb's alert is about
+      notifications: [...this.notifications].sort((a, b) => b.ts - a.ts).filter((n, i) => i < 200 || (n.decision && !n.decision.answer)),
       garth: {
         state: this.garthState(),
         channels: [...this.channels.values()]
@@ -144,6 +426,7 @@ export class World extends EventEmitter {
         ...(this.speaker ? { speaker: this.speaker } : {}),
       },
       settings: this.settings,
+      schedules: [...this.schedules.values()].sort((a, b) => a.nextAt - b.nextAt),
     };
   }
 
@@ -154,7 +437,53 @@ export class World extends EventEmitter {
 
   changed() {
     this.emit("change");
-    if (!this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 250);
+    this.scheduleSave();
+  }
+
+  /** The operator has a page open. Saved without a snapshot broadcast: nothing on screen depends on it. */
+  seen() {
+    this.lastSeen = Date.now();
+    this.scheduleSave();
+  }
+
+  /** Whether an operator message with this client id has already been accepted. */
+  hasClientMessage(id: string) {
+    return this.clientMessageIds.has(id);
+  }
+
+  /** Remember an accepted operator message; the oldest id goes once the set is full. Saved like any change. */
+  rememberClientMessage(id: string) {
+    this.clientMessageIds.add(id);
+    for (const old of this.clientMessageIds) {
+      if (this.clientMessageIds.size <= MAX_CLIENT_MESSAGE_IDS) break;
+      this.clientMessageIds.delete(old);
+    }
+    this.scheduleSave();
+  }
+
+  /** Coalesce writes: everything changed in a burst lands in one save, at most one every SAVE_EVERY ms. */
+  private scheduleSave() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.save(), Math.max(SAVE_DELAY, this.savedAt + SAVE_EVERY - Date.now()));
+  }
+
+  /** Write any pending change now (on shutdown, so nothing from the last second or so is lost). */
+  flush() {
+    this.log.flushSync();
+    if (!this.saveTimer) return;
+    clearTimeout(this.saveTimer);
+    this.save();
+  }
+
+  /** Write now, changed or not: for the moment a turn starts or ends, which a kill -9 a moment later must not undo. */
+  saveNow() {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.save();
+  }
+
+  /** Save soon without broadcasting a snapshot (for state the UI doesn't show, like G.A.R.T.H.'s queue). */
+  persist() {
+    this.scheduleSave();
   }
 
   /** Push a non-snapshot message to UI clients (streaming deltas, per-task events). */
@@ -162,10 +491,17 @@ export class World extends EventEmitter {
     this.emit("ui", msg);
   }
 
-  notify(n: Omit<Notification, "id" | "ts" | "read">): Notification {
+  /** The one place notifications and decision requests are created. push.ts listens ("notification") and sends phone pushes. */
+  notify(n: Omit<Notification, "id" | "ts" | "read">, opts: NotifyOptions = {}): Notification {
     const full: Notification = { id: newId("n_"), ts: Date.now(), read: false, ...n };
     this.notifications.push(full);
+    capNotifications(this.notifications);
     this.changed();
+    try {
+      this.emit("notification", full, opts);
+    } catch (e) {
+      console.error("[world] notification listener failed:", (e as Error).message);
+    }
     return full;
   }
 
@@ -227,38 +563,62 @@ export class World extends EventEmitter {
 
   private save() {
     this.saveTimer = null;
+    this.savedAt = Date.now();
     const p: Persisted = {
       tasks: [...this.tasks.values()],
       notifications: this.notifications,
-      channels: [...this.channels.values()].map(({ state: _s, ...c }) => c),
+      channels: [...this.channels.values()].map(({ state: _s, ...c }) => (c.surfaces ? { ...c, surfaces: c.surfaces.filter((x) => !x.id.startsWith(PRIVATE_SURFACE_PREFIX)) } : c)),
       lastTurnChannel: this.lastTurnChannel,
       speaker: this.speaker,
+      lastSeen: this.lastSeen,
       settings: this.settings,
+      schedules: [...this.schedules.values()],
+      pendingTurns: Object.fromEntries([...this.pendingTurns].filter(([, list]) => list.length)),
+      ...(this.inFlightTurns.size ? { inFlightTurns: Object.fromEntries(this.inFlightTurns) } : {}),
+      // live state (status, load; agents live elsewhere) and HQ's refusal flags are re-learned after a restart
+      outposts: [...this.outposts.values()]
+        .filter((o) => !o.embedded && o.id !== LOCAL_OUTPOST)
+        .map(({ status: _s, load: _l, authRejected: _r, authRejectedAt: _ra, usingPreviousToken: _p, ...o }): RememberedOutpost => o),
+      push: this.push,
+      clientMessageIds: [...this.clientMessageIds],
     };
     // atomic: write a temp file and rename it over the old one, so a restart mid-save can never leave a
     // half-written hq.json; the previous good copy is kept as hq.json.bak
     const tmp = this.file + ".tmp";
     try {
       fs.writeFileSync(tmp, JSON.stringify(p));
+      this.backupForTheDay(tmp);
       if (fs.existsSync(this.file)) fs.copyFileSync(this.file, this.file + ".bak");
       fs.renameSync(tmp, this.file);
     } catch (err) {
       console.error("[world] save failed:", err);
     }
   }
+
+  /** The day's first save keeps a copy of what it is about to replace (.bak is overwritten every save). A failure here never stops the save. */
+  private backupForTheDay(pending: string, now = Date.now()) {
+    const day = localDay(now);
+    if (this.backupDay === day) return;
+    try {
+      dailyBackup(fs.existsSync(this.file) ? this.file : pending, path.join(this.dataDir, "backups"), now);
+      this.backupDay = day;
+    } catch (e) {
+      console.error("[world] could not write the daily backup:", (e as Error).message);
+    }
+  }
 }
 
 /**
- * Read saved state. An unreadable hq.json is kept aside (hq.json.corrupt-<time>) and the backup is
- * used instead; starting empty would let the next save overwrite everything.
+ * Read saved state, and which file it came from. An unreadable hq.json is kept aside (hq.json.corrupt-<time>) and the
+ * backup is used instead; starting empty would let the next save overwrite everything.
  */
-function readState(file: string): Persisted | null {
+function readState(file: string): { state: Persisted | null; from?: string } {
   for (const f of [file, file + ".bak"]) {
     if (!fs.existsSync(f)) continue;
     try {
       const p = JSON.parse(fs.readFileSync(f, "utf8")) as Persisted;
       if (f !== file) console.warn(`[world] ${path.basename(file)} was unreadable; recovered state from ${path.basename(f)}`);
-      return p;
+      return { state: p, from: f };
     } catch (e) {
       if (f === file) {
         const keep = `${file}.corrupt-${Date.now()}`;
@@ -267,5 +627,5 @@ function readState(file: string): Persisted | null {
       }
     }
   }
-  return null;
+  return { state: null };
 }

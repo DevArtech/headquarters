@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { cleanEnv } from "@hq/outpost";
-import { describe, type Sink } from "./garth-cc.js";
+import { describe, terminate, type Sink } from "./garth-cc.js";
 
 /** How to launch one ACP agent. */
 export interface AcpAgent {
@@ -25,6 +25,7 @@ export interface AcpOptions {
   mcpBridge: string; // path to bin/mcp-bridge.mjs
   hqApi: string;
   hqToken: string;
+  garthKeyFile?: string; // where the bridge key is (secrets.ts): unlocks the Spotify and Signal tools
   channelId?: string; // tool calls from this session are attributed to this channel
 }
 
@@ -51,12 +52,14 @@ export class AcpBrain {
   private stderr = "";
   private sessionId?: string;
   private loaded?: string; // session live in the current process
+  private dying?: Promise<void>; // an aborted process still on its way out
 
   constructor(private opts: AcpOptions) {
     this.sessionId = opts.sessionId;
   }
 
   async turn(text: string, sink: Sink): Promise<void> {
+    await this.dying;
     const sessionId = await this.session();
     const t: Turn = { sink, sessionId, said: "" };
     this.current = t;
@@ -77,6 +80,15 @@ export class AcpBrain {
   stop() {
     this.proc?.kill("SIGTERM");
     this.proc = null;
+    this.close(new Error(`${this.opts.agent.label} was stopped`));
+  }
+
+  /** Give up on the current turn: its process goes and session/prompt rejects now. The next turn starts a new process and resumes or loads the session. */
+  abort(reason: string) {
+    const p = this.proc;
+    this.proc = null;
+    if (p) this.dying = terminate(p);
+    this.close(new Error(reason));
   }
 
   private async session(): Promise<string> {
@@ -89,7 +101,7 @@ export class AcpBrain {
           name: "hq",
           command: process.execPath,
           args: [this.opts.mcpBridge],
-          env: Object.entries({ HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "" }).map(([name, value]) => ({ name, value })),
+          env: Object.entries({ HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" }).map(([name, value]) => ({ name, value })),
         },
       ],
       ...(caps._meta?.antigravity?.systemPrompt?.append ? { _meta: { antigravity: { systemPrompt: { append: this.opts.systemPrompt } } } } : {}),
@@ -125,11 +137,14 @@ export class AcpBrain {
     const proc = spawn(agent.command, agent.args, { cwd: this.opts.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     this.proc = proc;
     proc.stderr!.on("data", (d) => (this.stderr = (this.stderr + d.toString()).slice(-4000)));
-    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.onLine(l));
-    proc.on("error", (e) => this.close(new Error(`could not start ${agent.label}: ${e.message}`)));
+    // once replaced, an old process's lines and exit say nothing about the new one, which may be mid-turn on the same session
+    readline.createInterface({ input: proc.stdout! }).on("line", (l) => this.proc === proc && this.onLine(l));
+    proc.stdin!.on("error", () => {}); // a write racing its exit (EPIPE) is the close handler's to report, not a crash
+    proc.on("error", (e) => this.proc === proc && this.close(new Error(`could not start ${agent.label}: ${e.message}`)));
     proc.on("close", (code) => {
-      if (this.proc === proc) this.proc = null;
       if (tmp) fs.rm(tmp, { recursive: true, force: true }, () => {}); // the agent unpacks itself here
+      if (this.proc !== proc) return;
+      this.proc = null;
       this.close(new Error(`${agent.label} exited (${code})${this.stderr ? ": " + this.stderr.trim().split("\n").slice(-3).join(" ") : ""}`));
     });
     this.ready = this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }).then(
@@ -146,6 +161,8 @@ export class AcpBrain {
   private request(method: string, params: unknown): Promise<any> {
     const id = ++this.rpc;
     return new Promise((resolve, reject) => {
+      // no process, no answer, ever: session/resume's fallback to session/new lands here when the process dies under it
+      if (!this.proc) return reject(new Error(`${this.opts.agent.label} isn't running`));
       this.pending.set(id, { resolve, reject });
       this.send({ id, method, params });
     });
@@ -181,6 +198,7 @@ export class AcpBrain {
     }
     const t = this.current;
     if (j.method !== "session/update" || !t || j.params?.sessionId !== t.sessionId) return; // includes history replayed by session/load
+    t.sink.alive(); // tool results and thinking arrive as updates too
     const u: Json = j.params.update ?? {};
     switch (u.sessionUpdate) {
       case "agent_message_chunk":
