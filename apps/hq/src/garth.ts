@@ -8,6 +8,7 @@ import { ClaudeCodeBrain, type Sink } from "./garth-cc.js";
 import { CursorBrain, cursorSignedIn } from "./garth-cursor.js";
 import { CodexBrain } from "./garth-codex.js";
 import { ReplyFilter } from "./garth-reply-filter.js";
+import { gateOpen, isOpenGate } from "./gate.js";
 import { pushWords } from "./push.js";
 import { INTEGRATION_TOOLS, TOOLS, createToolRunner, reachTargets, turnCause, type ToolRunner, type TurnCause } from "./garth-tools.js";
 import { makeBridgeKey, sameSecret } from "./secrets.js";
@@ -475,7 +476,20 @@ export class Garth {
     if (REBOOT.test(text)) return this.reboot(id);
     this.world.say(id, "user", text);
     this.leaveSafeMode("operator"); // only here and in handleDecision: a [scheduled] turn's cause says operator too
-    this.enqueue(id, text, { operator: true });
+    this.gateFirst(text, (told) => this.enqueue(id, text + told, { operator: true }));
+  }
+
+  /**
+   * Words that are simply "open the gate": press now rather than after a brain has thought about it, which takes
+   * seconds, and then let the turn run as usual so it's answered the usual way on any device. Only for the operator's
+   * own words (these three ways in), never an [event], a [scheduled] turn or a task's output.
+   */
+  private gateFirst(heard: string, go: (told: string) => void) {
+    if (!isOpenGate(heard)) return go("");
+    void gateOpen().then(
+      (r) => go(`\n[Headquarters has already pressed the gate's button for this request, so don't call gate_open. Result: ${r.pressed ? "pressed; tell them it's opening" : r.note}]`),
+      (e) => go(`\n[Headquarters tried to press the gate's button for this request and failed, so don't call gate_open: ${(e as Error).message}]`),
+    );
   }
 
   /**
@@ -522,7 +536,7 @@ export class Garth {
    */
   phoneTurn(channelId: string, text: string, heard: string, hooks: PhoneTurnHooks) {
     this.leaveSafeMode("operator");
-    this.enqueue(this.world.channel(channelId).id, text, { operator: true, phone: true, heard }, undefined, hooks);
+    this.gateFirst(heard, (told) => this.enqueue(this.world.channel(channelId).id, text + told, { operator: true, phone: true, heard }, undefined, hooks));
   }
 
   /**
@@ -532,7 +546,7 @@ export class Garth {
   carTurn(text: string, heard: string, cutOff: boolean, hooks: PhoneTurnHooks) {
     this.world.carChannel();
     this.leaveSafeMode("operator");
-    this.enqueue(CAR_CHANNEL, text, { operator: true, car: true, heard, ...(cutOff ? { cutOff } : {}) }, undefined, hooks);
+    this.gateFirst(heard, (told) => this.enqueue(CAR_CHANNEL, text + told, { operator: true, car: true, heard, ...(cutOff ? { cutOff } : {}) }, undefined, hooks));
   }
 
   /** The car app was unpaired: what it left waiting never runs. */

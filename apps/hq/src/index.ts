@@ -1,3 +1,4 @@
+import { watchGate } from "./gate.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -100,6 +101,7 @@ server.on("listening", () => {
 
 function warmUp() {
   garth.warm().catch(() => {});
+  if (process.env.HQ_NO_DOTENV !== "1") watchGate(); // not the test suite or a boot check: both are throwaway copies
   // load the voice model in the background so the first spoken reply isn't delayed
   if (voiceConfig.enabled) loadVoice().catch(() => {});
   // and the speech model, so the first thing the operator says is transcribed at once

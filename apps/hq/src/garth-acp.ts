@@ -53,6 +53,7 @@ export class AcpBrain {
   private sessionId?: string;
   private loaded?: string; // session live in the current process
   private dying?: Promise<void>; // an aborted process still on its way out
+  private unbriefed = false; // this agent can't take a system prompt: the next message carries it instead
 
   constructor(private opts: AcpOptions) {
     this.sessionId = opts.sessionId;
@@ -64,7 +65,9 @@ export class AcpBrain {
     const t: Turn = { sink, sessionId, said: "" };
     this.current = t;
     try {
-      const res = await this.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+      const brief = this.unbriefed ? `[instructions]\n${this.opts.systemPrompt}\n[end instructions]\n\n` : "";
+      const res = await this.request("session/prompt", { sessionId, prompt: [{ type: "text", text: brief + text }] });
+      this.unbriefed = false;
       this.flush(t);
       if (res?.stopReason === "refusal") throw new Error("declined that request");
     } finally {
@@ -124,6 +127,7 @@ export class AcpBrain {
         throw new Error(`${e.message}${models.length ? ` Available: ${models.join(", ")}.` : ""}`);
       });
     }
+    this.unbriefed = !caps._meta?.antigravity?.systemPrompt?.append;
     return (this.loaded = id);
   }
 

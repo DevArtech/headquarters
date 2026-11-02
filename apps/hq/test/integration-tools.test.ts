@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import { Sandbox } from "./helpers.ts";
 
 const sb = new Sandbox();
-const INTEGRATION = /^(spotify_|signal_|phone_|integrations_status$|call_operator$|call_status$|call_voicemail_|twilio_status$)/;
+const INTEGRATION = /^(spotify_|signal_|phone_|gate_open$|integrations_status$|call_operator$|call_status$|call_voicemail_|twilio_status$)/;
 let bridgeKey: string;
 
 before(async () => {

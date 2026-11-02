@@ -144,7 +144,10 @@ async function copyText(text: string): Promise<boolean> {
     area.style.position = "fixed";
     area.style.opacity = "0";
     document.body.appendChild(area);
+    const before = document.activeElement as HTMLElement | null;
+    area.focus();
     area.select();
+    area.setSelectionRange(0, text.length);
     let ok = false;
     try {
       ok = document.execCommand("copy");
@@ -152,6 +155,7 @@ async function copyText(text: string): Promise<boolean> {
       /* reported below */
     }
     area.remove();
+    before?.focus?.();
     return ok;
   }
 }
