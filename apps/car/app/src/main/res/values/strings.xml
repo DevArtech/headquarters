@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">G.A.R.T.H.</string>
+    <!-- Must stay the same in every state: see TalkScreen. -->
+    <string name="row_title">G.A.R.T.H.</string>
+    <string name="talk">Talk</string>
+</resources>
