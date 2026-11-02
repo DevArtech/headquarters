@@ -55,6 +55,48 @@ The local outpost isn't HQ's child: it dials `ws://127.0.0.1:<HQ_PORT>/ws/outpos
 - **Repeated crashes** (`SUPERVISE_MAX_CRASHES`, default 6, without staying up for `SUPERVISE_STABLE_MS`; or 3 failed boots) stop the restarts. The supervisor then tries once every 30 minutes (`SUPERVISE_RETRY_MS`), or at once on a code change, with `HQ_SAFE_MODE=1`. Each failed try goes back to waiting, not to another burst.
 - **Safe mode**: HQ boots and serves the UI, outposts and tasks, but runs no G.A.R.T.H. turn, because a saved turn may be what killed it. Queued turns stay saved in `data/hq.json`, new event, schedule and briefing turns wait with them, and no brain or voice model is started. A warn notification says it crashed repeatedly, where the crash log is and how many turns are held. It reaches the phone once per outage (again after 6 hours if still in safe mode), except during quiet hours, when a warn only goes to the inbox. Held turns don't count as busy, so a code change with the fix can still restart it, and they stay held across that restart. A message or decision answer from you, or `SUPERVISE_STABLE_MS` of staying up, leaves safe mode and releases the held turns, oldest first. A turn that was in flight during the crash is reported, never replayed, so each crash uses up the turn that caused it. A supervisor restart forgets the crash count and safe mode, so a reboot boots normally. If HQ can't boot at all it can't notify anyone; only the logs and `pnpm service:status` show that.
 
+### Running on Windows through WSL
+
+HQ can live in WSL 2 (Debian 13, repo at `~/headquarters`, Node and `pnpm` installed inside Debian) with Tailscale on the Windows side.
+
+**Proven on the PC**: after a power cut with nobody logged in, Tailscale reconnects and a systemd service in WSL comes up, kept alive by the scheduled task. The test suite passes there, apart from the four launchd tests, which now skip. A trial HQ works under `pnpm start`, with `~/.local/bin` on its PATH.
+
+**Not yet proven**: everything from the installer's unit onwards. Nobody has run it on real systemd, and `pnpm dev`, which it starts, has only been tried as `pnpm start`. Also unproven: `tailscale serve` reaching HQ through WSL's localhost forwarding with nobody logged in, `adb.exe` running from a service, the emulator starting unattended, and the phone and car app against this setup. Check each one before retiring the Mac.
+
+On Windows, once each:
+
+1. **BIOS**: set power restore to "always on" (the name varies), so a power cut ends in a boot.
+2. **Sleep off**: `powercfg /change standby-timeout-ac 0` and `powercfg /change hibernate-timeout-ac 0`. A sleeping machine runs nothing.
+3. **Tailscale**: `tailscale set --unattended`, so it stays connected with nobody logged in.
+4. **Scheduled task** "Keep WSL Running": at startup, whether anyone is logged in or not, it holds a `wsl.exe` open so WSL boots and doesn't stop when idle.
+
+In Debian:
+
+1. **systemd**: `/etc/wsl.conf` holds `[boot]` and `systemd=true` on two lines; after changing it, run `wsl --shutdown` from Windows.
+2. **Settings in `.env`** (they can't go in the unit, which holds only `PATH` and `LANG`):
+   ```
+   HQ_HOST=127.0.0.1
+   HQ_PHONE_HOST=<the PC's tailnet IP or .ts.net name>
+   HQ_CAR_URL=https://<the PC>.<tailnet>.ts.net
+   HQ_ADB=/mnt/c/Users/<you>/AppData/Local/Android/Sdk/platform-tools/adb.exe
+   ```
+   Tailscale runs on Windows, so inside WSL HQ can neither see a tailnet address nor run `tailscale`. That's what the first three are for. Without `HQ_PHONE_HOST`, phone pairing offers the loopback address and warns that the phone can't reach it. `HQ_GATE_DEVICE` picks the emulator if it isn't `emulator-5554`.
+3. **Install**: stop any `pnpm start` or `pnpm dev`, then run `pnpm service:install` as yourself, not with sudo. It refuses without `node` or `pnpm`, or while something holds HQ's port, and warns about each missing harness. It writes `~/.config/headquarters/headquarters.service` and prints the sudo commands, which you run yourself. It never calls sudo. `node scripts/install-service.mjs install --dry-run` shows the unit first.
+4. **Check it**: `pnpm service:status`.
+
+`pnpm service:uninstall` works the same way: it prints the sudo commands and leaves the logs.
+
+- **Why a system unit**: a user unit starts at boot only with lingering on, and this machine must come back with nobody logged in. It runs as you (`User=`), enabled for `multi-user.target`.
+- **PATH**: captured at install as on a Mac, always with `~/.local/bin`, for Claude Code. Directories on Windows drives (`/mnt/c/...`) are left out, so a Windows `pnpm` can't pass for Debian's. Install again after moving a tool.
+- **Restarting**: `Restart=always`, 30 s apart, without ever giving up, like launchd's `KeepAlive`. A clean exit comes back too; `systemctl stop` stays stopped, and may then show `failed`, since a stopped HQ can exit non-zero. `KillMode=mixed` gives `service-run.mjs` the SIGTERM alone, as launchd does, so it stops the tree in order. Unlike on a Mac, anything still running in the service afterwards gets SIGKILL, including a process that detached itself.
+- **Logs**: `~/.local/state/headquarters/headquarters.log`, rotated and cleaned of secrets as on a Mac. The wrapper failing to start goes to the journal, not a `launchd.log`: `sudo journalctl -u headquarters.service -n 50`.
+- **`tailscale serve`**, in Windows: `tailscale serve --bg 4800` gives the HTTPS address push and the car app need. Plain ports need their own forward, as HQ only listens on loopback: `tailscale serve --bg --tcp=4800 tcp://localhost:4800` for the phone and other outposts, whose `HQ_URL` then points at the PC. HQ_TOKEN still guards all of it. Pair the phone and car app again after the move.
+- **The gate**: start the emulator on Windows with `emulator.exe -avd <name>` and sign in to MyQ once. While it's off, HQ stays quiet and a press says the emulator isn't running. Check adb from where the service runs, without tapping anything:
+  ```
+  sudo systemd-run --uid="$USER" --pipe --wait /mnt/c/Users/<you>/AppData/Local/Android/Sdk/platform-tools/adb.exe -s emulator-5554 shell "dumpsys activity activities | grep -m1 topResumedActivity"
+  ```
+  An `Exec format error` means systemd dropped Windows interop. The community's fix, not Microsoft's, is the line `:WSLInterop:M::MZ::/init:PF` in `/usr/lib/binfmt.d/WSLInterop.conf`, then `sudo systemctl restart systemd-binfmt`.
+
 ### Access token
 
 `HQ_TOKEN` guards everything that can act on the fleet (the shell and files of every outpost): every `/api/*` route, the UI's `/ws/ui` socket and the outposts' `/ws/outpost` socket.
@@ -443,7 +485,7 @@ Read notifications are capped at the latest 200; unread ones and unanswered deci
 
 ## Tests
 
-`pnpm test` runs the smoke suite in `apps/hq/test` (`node --import tsx --test`, no dependencies of its own, about 90 s). Most of it boots a real HQ and a real outpost and checks behaviour from outside: auth, a shell task's round trip, tasks surviving an HQ restart, outbox dedupe, signal-cli orphan reaping and the gate on the Spotify and Signal tools. Schedules, task linking and the deploy manifest are tested directly. Hang detection, the crash cap and safe mode run against stub children and a real HQ under the real supervisor. The service's plist and logs are tested with dry runs, a temp `$HOME` and a stub `launchctl`, never the real one. The boot check runs against stub children for the supervisor's behaviour and against a real HQ as the throwaway for what it can reach. `pnpm test` isn't part of the supervisor's restart gate, which is the typecheck and the boot check.
+`pnpm test` runs the smoke suite in `apps/hq/test` (`node --import tsx --test`, no dependencies of its own, about 90 s). Most of it boots a real HQ and a real outpost and checks behaviour from outside: auth, a shell task's round trip, tasks surviving an HQ restart, outbox dedupe, signal-cli orphan reaping and the gate on the Spotify and Signal tools. Schedules, task linking and the deploy manifest are tested directly. Hang detection, the crash cap and safe mode run against stub children and a real HQ under the real supervisor. The service's plist and logs are tested with dry runs, a temp `$HOME` and a stub `launchctl`, never the real one (those tests skip off macOS). Its systemd unit is tested on any OS the same way, with a stub `systemctl` and a made-up `/proc`. The boot check runs against stub children for the supervisor's behaviour and against a real HQ as the throwaway for what it can reach. `pnpm test` isn't part of the supervisor's restart gate, which is the typecheck and the boot check.
 
 It is safe to run beside the real HQ. `apps/hq/test/helpers.ts` gives every process it starts a temp port, data dir, secrets dir, `$HOME` and outpost id file, and a random token, in an environment built from nothing, with `HQ_NO_DOTENV=1`. `PATH` holds only stub `claude` and `codex` plus `/usr/bin` and `/bin`, and G.A.R.T.H.'s brain and signal-cli are stubs, so no real harness, Signal daemon or account is reached, and with no push subscriptions nothing reaches a phone. Processes are stopped by process group in `after()` hooks. The first and last test files check that the real signal-cli daemon and `~/.hq-outpost-id` are untouched and that nothing was left behind. If the real HQ restarts during a run (taking its daemon with it), the daemon check reports that rather than failing. A test process killed outright with SIGKILL can't clean up after itself; look for `hq-test-` in `ps`.
 

@@ -38,7 +38,7 @@ export function spotifyConfigured() {
   return !!clientId();
 }
 
-/** spotify_connect: a sign-in URL for the operator to open on the HQ Mac (the redirect is to its loopback address). */
+/** spotify_connect: a sign-in URL for the operator to open on the Headquarters machine (the redirect is to its loopback address). */
 export function connectUrl(channelId?: string) {
   const id = clientId();
   if (!id) throw new SpotifyError("SPOTIFY_CLIENT_ID isn't set in Headquarters' .env. The operator needs to create an app at developer.spotify.com, add the redirect URI " + redirectUri() + ", put its client id in .env as SPOTIFY_CLIENT_ID and restart Headquarters.");
