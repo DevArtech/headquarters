@@ -1,9 +1,13 @@
-import type { Harness, Lane, Task, TaskEvent } from "@hq/protocol";
+import type { Agent, Harness, Lane, Task, TaskEvent } from "@hq/protocol";
 import { inferTopic, newId, taskTerms, termSimilarity } from "@hq/protocol";
 import type { Fleet } from "./fleet.js";
-import type { World } from "./world.js";
+import { PHONE_DEVICE_ID, type World } from "./world.js";
 
-const MAX_EVENTS = 500;
+/** After a reconnecting task's outpost says hello again: how long its agent has to show up alive or finish. */
+const RECONNECT_GRACE = 60_000;
+/** How long a task stays reconnecting when its outpost never comes back. */
+const RECONNECT_TIMEOUT = 10 * 60_000;
+const ALIVE = new Set<Agent["status"]>(["starting", "running", "waiting"]);
 
 export interface NewTask {
   title: string;
@@ -12,6 +16,7 @@ export interface NewTask {
   harness: Harness;
   lane?: Lane;
   cwd?: string;
+  allowedTools?: string[]; // extra tools / permission rules for its agent, on top of the harness defaults
   createdBy: "user" | "garth";
   channelId?: string;
   topic?: string; // cloud of related work; the first parent's, or inferred from earlier tasks, when not given
@@ -60,10 +65,40 @@ function followUpOf(t: Pick<Task, "title" | "instruction" | "channelId" | "topic
   return best.task;
 }
 
+/** A stretch of time in plain words: "45 seconds", "20 minutes", "2 hours". */
+export function span(ms: number) {
+  const s = Math.round(ms / 1000);
+  const [n, unit] = s < 120 ? [s, "second"] : s < 2 * 3600 ? [Math.round(s / 60), "minute"] : [Math.round(s / 3600), "hour"];
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
 /** Task lifecycle: create → dispatch to an Outpost → ingest agent events → finish → notify. */
 export class Tasks {
+  /** Per outpost: the grace period after it reconnected, at the end of which its unclaimed reconnecting tasks fail. */
+  private graceTimers = new Map<string, NodeJS.Timeout>();
+  /** Running tasks being watched for silence, timed on HQ's clock: event times are the outpost's, which may differ. */
+  private quiet = new Map<string, { updatedAt: number; since: number; warned: boolean }>();
+  private silentMs = Number(process.env.GARTH_TASK_SILENT_MS) || 60 * 60_000; // read here: index.ts loads .env after its imports
+
   constructor(private world: World, private fleet: Fleet) {
     world.on("agent.event", (m: { taskId: string; agentId: string; event: TaskEvent }) => this.onEvent(m));
+    const every = Math.max(250, Math.min(60_000, this.silentMs / 4));
+    let lastTick = Date.now();
+    setInterval(() => {
+      // the machine slept (or HQ froze): that wasn't the task being quiet
+      const gap = Date.now() - lastTick;
+      lastTick += gap;
+      if (gap > Math.max(4 * every, 30_000)) for (const q of this.quiet.values()) q.since += gap;
+      this.checkSilent();
+    }, every).unref();
+    // tasks left running on remote outposts when HQ went down (see World): wait for their outposts to report
+    world.on("outpost.hello", (outpostId: string) => this.onOutpostHello(outpostId));
+    world.on("outpost.agents", (outpostId: string, agents: Agent[]) => this.reclaim(outpostId, agents));
+    for (const t of world.tasks.values()) {
+      if (t.status !== "reconnecting") continue;
+      const deadline = (t.reconnectingSince ?? t.updatedAt) + RECONNECT_TIMEOUT;
+      setTimeout(() => this.lose(t.id, "outpost did not reconnect after HQ restarted"), Math.max(0, deadline - Date.now())).unref();
+    }
     // tasks from before topics and parents existed: file them oldest first, as if they had just been made
     const all = [...world.tasks.values()].sort((a, b) => a.createdAt - b.createdAt);
     let filed = false;
@@ -93,6 +128,7 @@ export class Tasks {
   }
 
   create(input: NewTask): Task {
+    if (input.outpostId === PHONE_DEVICE_ID) throw new Error("the phone isn't an outpost: it can't run tasks");
     const now = Date.now();
     const earlier = [...this.world.tasks.values()];
     const named = [...new Set(input.parentIds ?? [])].flatMap((id) => this.world.tasks.get(id) ?? []);
@@ -106,6 +142,7 @@ export class Tasks {
       harness: input.harness,
       lane: input.lane ?? "local",
       cwd: input.cwd,
+      ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
       status: "queued",
       createdBy: input.createdBy,
       channelId: input.channelId,
@@ -115,6 +152,7 @@ export class Tasks {
       createdAt: now,
       updatedAt: now,
       events: [],
+      eventCount: 0,
     };
     this.world.tasks.set(task.id, task);
     this.world.changed();
@@ -125,13 +163,16 @@ export class Tasks {
    * Connect a task to more parents, or disconnect it from some. A parent must be older than the task,
    * so links always run forward in time and can never loop.
    */
-  link(taskId: string, add: string[] = [], remove: string[] = []): Task {
+  link(taskId: string, add: string[] = [], remove: string[] = [], fromGarth?: boolean): Task {
     const task = this.must(taskId);
     for (const id of add) {
+      if (task.parentIds?.includes(id)) continue; // linked already, and it may have been archived since
       const p = this.must(id);
       if (p.createdAt >= task.createdAt) throw new Error(`${id} is not older than ${taskId}, so it can't be its parent`);
     }
     task.parentIds = [...new Set([...(task.parentIds ?? []), ...add])].filter((id) => !remove.includes(id));
+    // whether it also hangs off G.A.R.T.H. (a task with no parents always does)
+    if (fromGarth !== undefined) task.fromOperator = fromGarth;
     this.world.changed();
     return task;
   }
@@ -144,6 +185,7 @@ export class Tasks {
         lane: task.lane,
         instruction: task.instruction,
         cwd: task.cwd,
+        ...(task.allowedTools?.length ? { allowedTools: task.allowedTools } : {}),
       })) as { agentId: string };
       task.agentId = res.agentId;
       task.status = "running";
@@ -162,6 +204,7 @@ export class Tasks {
     const task = this.must(taskId);
     if (task.agentId) await this.fleet.request(task.outpostId, "agent.cancel", { agentId: task.agentId }).catch(() => {});
     task.status = "cancelled";
+    delete task.reconnectingSince;
     task.updatedAt = Date.now();
     this.world.changed();
   }
@@ -175,9 +218,9 @@ export class Tasks {
     const task = this.must(taskId);
     if (task.agentId) await this.fleet.request(task.outpostId, "agent.cancel", { agentId: task.agentId }).catch(() => {});
     if (instruction?.trim()) task.instruction = instruction.trim();
-    delete task.agentId, delete task.result, delete task.error;
+    delete task.agentId, delete task.result, delete task.error, delete task.reconnectingSince;
     task.status = "queued";
-    task.events.push({ ts: Date.now(), type: "status", payload: "restarted" });
+    this.world.addEvent(task, { ts: Date.now(), type: "status", payload: "restarted" });
     task.updatedAt = Date.now();
     this.world.changed();
     return this.dispatch(task);
@@ -189,17 +232,101 @@ export class Tasks {
     task.status = "running";
     task.updatedAt = Date.now();
     this.world.changed();
-    await this.fleet.request(task.outpostId, "agent.send", { agentId: task.agentId, text });
+    await this.fleet.request(task.outpostId, "agent.send", { agentId: task.agentId, text, ...(task.allowedTools?.length ? { allowedTools: task.allowedTools } : {}) });
+  }
+
+  /**
+   * Warn once about a running task that has said nothing for GARTH_TASK_SILENT_MS. Informational: some shell tasks are
+   * rightly quiet, so nothing is stopped. Any change to the task (an event, a follow-up, a reconnect) starts the count
+   * over and it may warn again later; so does leaving "running", which is how needs_input and reconnecting are exempt.
+   */
+  checkSilent(now = Date.now()) {
+    for (const id of this.quiet.keys()) if (this.world.tasks.get(id)?.status !== "running") this.quiet.delete(id);
+    for (const t of this.world.tasks.values()) {
+      if (t.status !== "running") continue;
+      const q = this.quiet.get(t.id);
+      if (!q || q.updatedAt !== t.updatedAt) {
+        this.quiet.set(t.id, { updatedAt: t.updatedAt, since: now, warned: false });
+        continue;
+      }
+      if (q.warned || now - q.since < this.silentMs) continue;
+      q.warned = true;
+      const quietFor = now - q.since;
+      this.world.notify({ level: "warn", title: `Quiet task: ${t.title}`, body: `Still running, but it has said nothing for ${span(quietFor)}. It hasn't been stopped: some tasks are just quiet.`, taskId: t.id });
+      this.world.emit("task.silent", t, quietFor);
+    }
+  }
+
+  /** An outpost said hello: give its reconnecting tasks a little while to be claimed by a live agent or finished. */
+  private onOutpostHello(outpostId: string) {
+    clearTimeout(this.graceTimers.get(outpostId));
+    this.graceTimers.delete(outpostId);
+    if (![...this.world.tasks.values()].some((t) => t.outpostId === outpostId && t.status === "reconnecting")) return;
+    const timer = setTimeout(() => {
+      this.graceTimers.delete(outpostId);
+      for (const t of [...this.world.tasks.values()]) if (t.outpostId === outpostId) this.lose(t.id, "agent lost while HQ was down");
+    }, RECONNECT_GRACE);
+    timer.unref();
+    this.graceTimers.set(outpostId, timer);
+  }
+
+  /**
+   * An outpost reported its agents: a reconnecting task whose agent is still alive is running again. One whose
+   * agent has ended (or isn't listed) stays reconnecting: the outpost's buffered events finish it, else the grace
+   * period does.
+   */
+  private reclaim(outpostId: string, agents: Agent[]) {
+    let changed = false;
+    for (const t of this.world.tasks.values()) {
+      if (t.outpostId !== outpostId || t.status !== "reconnecting") continue;
+      // a task still queued when HQ went down may have had its agent started without HQ hearing the id back
+      const a = agents.find((x) => (t.agentId ? x.id === t.agentId : x.taskId === t.id));
+      if (!a || !ALIVE.has(a.status)) continue;
+      t.agentId = a.id;
+      t.status = a.status === "waiting" ? "needs_input" : "running";
+      delete t.reconnectingSince;
+      const event: TaskEvent = { ts: Date.now(), type: "status", payload: "reconnected after HQ restart" };
+      this.world.addEvent(t, event);
+      t.updatedAt = event.ts;
+      this.world.toUi({ type: "task.event", taskId: t.id, event });
+      changed = true;
+    }
+    if (changed) this.world.changed();
+  }
+
+  /** Give up on a task that is still reconnecting: fail it and tell G.A.R.T.H. */
+  private lose(taskId: string, error: string) {
+    const task = this.world.tasks.get(taskId);
+    if (!task || task.status !== "reconnecting") return;
+    task.status = "failed";
+    task.error = error;
+    delete task.reconnectingSince;
+    task.updatedAt = Date.now();
+    this.world.notify({ level: "error", title: `Lost: ${task.title}`, body: error, taskId: task.id });
+    this.world.emit("task.finished", task);
   }
 
   private onEvent({ taskId, agentId, event }: { taskId: string; agentId: string; event: TaskEvent }) {
     const task = this.world.tasks.get(taskId);
     // a restarted task's previous agent can still report as it winds down; only its current agent counts
     if (!task || (task.agentId && agentId !== task.agentId)) return;
-    task.events.push(event);
-    if (task.events.length > MAX_EVENTS) task.events.splice(0, task.events.length - MAX_EVENTS);
+    // an outpost re-sends a result or error it can't be sure arrived (the link died around then): count it once
+    if (this.world.isRepeatedTerminal(task, event)) return;
+    // a reconnecting task stays so on ordinary and status events (they may be buffered from an agent that has since
+    // ended); its agent's listing (reclaim), a result or error event, or the grace period settles it
+    if (task.status === "reconnecting") task.agentId ??= agentId;
+    this.world.addEvent(task, event);
     task.updatedAt = event.ts;
     this.world.toUi({ type: "task.event", taskId, event });
+
+    // kept on record, but an ended task stays ended: a cancelled agent's dying "exit" isn't a failure, and a late
+    // line of output isn't a second finish. (A late result or error can still settle a done or failed task, e.g.
+    // one given up as lost while HQ was down; follow-ups and restarts reopen a task before their agent reports.)
+    const terminal = event.type === "result" || event.type === "error";
+    if (task.status === "cancelled" || ((task.status === "done" || task.status === "failed") && !terminal)) {
+      this.world.changed();
+      return;
+    }
 
     switch (event.type) {
       case "result":
@@ -211,10 +338,12 @@ export class Tasks {
         task.error = String(event.payload ?? "");
         break;
       case "status":
+        if (task.status === "reconnecting") break; // buffered from before; reclaim decides whether it is still alive
         if (event.payload === "waiting") task.status = "needs_input";
         else if (event.payload === "running") task.status = "running";
         break;
     }
+    if (task.status !== "reconnecting") delete task.reconnectingSince;
     this.world.changed();
     if (task.status === "done" || task.status === "failed") this.world.emit("task.finished", task);
   }
