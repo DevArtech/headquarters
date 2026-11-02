@@ -14,8 +14,13 @@
  *   flight, saves its state and answers {type:"drained"} (stop it now) or {type:"not_now"} (busy again: keep
  *   waiting). No answer within DRAIN_TIMEOUT_MS counts as drained.
  * - Optional typecheck gate: if it fails, the running process keeps its old code and is told why.
- * - Boot watchdog: if a restart caused by G.A.R.T.H.'s edits crashes before "ready", the files it
- *   changed are stashed with `git stash push` (recoverable) and the previous code is restarted.
+ * - Checkpoints, only with --checkpoint (HQ; SUPERVISE_CHECKPOINT=0 turns it off): each time the child reports "ready",
+ *   the code it booted is recorded as refs/hq/last-good through a throwaway index, so the real index and working files
+ *   are never touched. Outposts don't pass it: the local one shares HQ's checkout and would call HQ's broken code good
+ *   whenever it came up itself. Without a .git directory (most outposts) nothing happens. See recordCheckpoint().
+ * - Boot watchdog: if a restart caused by G.A.R.T.H.'s edits crashes before "ready", the watched code goes back to the
+ *   checkpoint. Everything is saved first, as a ref under refs/hq/broken/. See rollBackToCheckpoint(). With no checkpoint,
+ *   the files it changed are stashed with `git stash push` (recoverable) and the previous code is restarted.
  * - Crash back-off: only a child that stayed up for STABLE_MS clears the crash count, so one that dies soon after
  *   "ready" backs off too.
  * - Exit code 75 from the child means "restart me now".
@@ -124,6 +129,18 @@ let bootCheckSettling = false; // a check was aborted by an edit: the next one w
 let changeGen = 0; // bumped by every code change
 let checkedGen = -1; // the generation of the code that last passed
 let abortedByGarth = false; // an aborted check's change was G.A.R.T.H.'s: the change that aborted it inherits that
+// The last code that reached "ready", for rollback. Opt-in per supervisor, and needs a checkout of its own.
+const CHECKPOINT = argv.includes("--checkpoint") && process.env.SUPERVISE_CHECKPOINT !== "0";
+const CHECKPOINT_REF = "refs/hq/last-good";
+const BROKEN_REF_PREFIX = "refs/hq/broken/";
+const CHECKPOINT_DELAY_MS = Number(process.env.SUPERVISE_CHECKPOINT_DELAY_MS) || 5000; // after "ready": boot has enough to do, and a child dying at once isn't "working"
+const CHECKPOINT_SETTLE_MS = 500; // file events arrive a little after the edit: wait for them before trusting a snapshot
+const GIT_TIMEOUT_MS = 60_000;
+const hasCheckout = () => fs.existsSync(path.join(root, ".git")); // here, not a repo further up: $HOME may be one
+let startGen = 0; // changeGen when the running child was spawned: the code it booted, if changeGen still says so
+let checkpointTimer = null;
+let checkpointQueue = Promise.resolve(); // one at a time, and rollback waits for it
+let rollingBack = false; // no start until the working tree is back
 
 const crashLogPath = () => path.join(fs.existsSync(path.join(root, "data")) ? path.join(root, "data") : root, `crash-${name}.log`);
 /** A crash log quotes whatever the child printed: credentials stay out of it, by shape and by this environment's token. */
@@ -155,6 +172,7 @@ function start(env = {}) {
   drainable = false;
   stderrTail = "";
   lastStart = Date.now();
+  startGen = changeGen;
   child = spawn(process.execPath, ["--import", "tsx", entry], {
     stdio: ["inherit", "inherit", "pipe", "ipc"],
     env: { ...process.env, ...env, ...(safeMode ? { HQ_SAFE_MODE: "1", HQ_CRASH_LOG: crashLogPath() } : {}) },
@@ -172,6 +190,7 @@ function start(env = {}) {
       drainable = !!m.drain;
       pingable = HANG_WATCH && !!m.ping;
       if (safeMode) watchSafeBoot(me, !!m.safeMode);
+      else scheduleCheckpoint(me); // a safe-mode boot skips too much to vouch for the code: see leftSafeMode
       changed = new Set();
       garthChanged = new Set();
       if (pending) maybeRestart(); // a change that arrived while this process was booting
@@ -196,6 +215,7 @@ function leftSafeMode(why) {
   safeMode = false;
   crashes = 0;
   log(why);
+  if (child && ready) scheduleCheckpoint(child);
 }
 
 /** A safe-mode child that stays up for STABLE_MS is told it may leave; one that doesn't know about safe mode just counts as recovered. */
@@ -252,6 +272,7 @@ async function onExit(me, code, signal) {
   child = null;
   pingable = false;
   clearTimeout(safeStableTimer);
+  clearTimeout(checkpointTimer);
   if (stopping) process.exit(0);
   // nothing left to protect: this goes through the crash path below, not the gate
   if (!restarting) bootCheck?.abort("the running process exited");
@@ -271,20 +292,17 @@ async function onExit(me, code, signal) {
   log(`process exited (${signal ?? code})${bootFailed ? " before becoming ready" : ""}`);
   if (bootFailed && garthChanged.size) {
     const files = [...garthChanged];
-    const msg = `hq-autorevert ${new Date().toISOString()}`;
+    rollingBack = true;
     ignoreUntil = Date.now() + 60_000;
-    const ok = await git(["stash", "push", "--include-untracked", "-m", msg, "--", ...files]);
+    const info = await rollBack(files);
     ignoreUntil = Date.now() + 1500;
+    rollingBack = false;
     garthChanged = new Set();
     changed = new Set();
     const crash = stderrTail.trim().split("\n").slice(-12).join("\n");
-    if (ok) {
-      log(`rolled back ${files.length} file(s) changed by G.A.R.T.H. into git stash "${msg}"`);
-      return start({
-        HQ_ROLLBACK: `Stashed as "${msg}" (git stash list; git stash show -p) — files: ${files.map((f) => path.relative(root, f)).join(", ")}\nCrash output:\n${crash}`,
-      });
-    }
-    return giveUp("rollback failed");
+    if (info === false) return giveUp("rollback failed");
+    if (info) return start({ HQ_ROLLBACK: `${info}\nCrash output:\n${crash}` });
+    // nothing was rolled back, so booting again at once would only crash the same way: the crash path below paces it
   }
   // crash loop protection: back off, and after repeated crashes stop trying at this pace.
   // A hung process only counts as up for as long as it answered: detecting a hang takes longer than STABLE_MS by
@@ -309,6 +327,157 @@ function git(args) {
     if (err) log(`git ${args[0]} failed: ${(errOut || err.message).trim()}`);
     resolve(!err);
   }));
+}
+
+/** Rejects with git's own message; resolves with its output. `input` goes to its stdin. */
+function gitOut(args, { env = {}, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = execFile("git", args, { cwd: root, env: { ...process.env, ...env }, timeout: GIT_TIMEOUT_MS, maxBuffer: 64_000_000 }, (err, out, errOut) => {
+      if (err) reject(new Error(`git ${args[0]}: ${(errOut || err.message).trim()}`));
+      else resolve(out);
+    });
+    // a git that died early must not take this process with it
+    p.stdin?.on("error", () => {});
+    p.stdin?.end(input);
+  });
+}
+
+// ── checkpoints ──
+
+/** The commit a ref or name points at, or null if it doesn't exist. */
+const resolveCommit = (name) => gitOut(["rev-parse", "--quiet", "--verify", `${name}^{commit}`]).then((o) => o.trim(), () => null);
+
+/** Run git through a throwaway index, so the real one is never read or written, whoever else is working in this checkout. */
+async function withTempIndex(fn) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hq-checkpoint-"));
+  try {
+    return await fn({ GIT_INDEX_FILE: path.join(tmp, "index") });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The working tree as git would keep it, as a tree id: tracked files and untracked ones that aren't ignored. It only adds
+ * objects to the store. A checkpoint is free to fail if a file vanishes under it; a rollback retries (retries > 0).
+ */
+async function snapshotTree(retries = 0) {
+  for (;;) {
+    try {
+      return await withTempIndex(async (env) => {
+        const head = await resolveCommit("HEAD");
+        if (head) await gitOut(["read-tree", head], { env });
+        await gitOut(["add", "-A", "--", "."], { env });
+        return (await gitOut(["write-tree"], { env })).trim();
+      });
+    } catch (e) {
+      if (retries-- <= 0) throw e;
+    }
+  }
+}
+
+/** A commit needs a name, and a machine or a launchd job may have none configured. These commits are only ever read by ref. */
+function commitTree(tree, parent, message) {
+  const who = { GIT_AUTHOR_NAME: "hq-supervisor", GIT_AUTHOR_EMAIL: "hq-supervisor@localhost", GIT_COMMITTER_NAME: "hq-supervisor", GIT_COMMITTER_EMAIL: "hq-supervisor@localhost" };
+  return gitOut(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", message], { env: who }).then((o) => o.trim());
+}
+
+/** After "ready", once the boot has had its moment. Failing here never touches the child; the worst case is an older checkpoint. */
+function scheduleCheckpoint(me) {
+  if (!CHECKPOINT || !hasCheckout()) return;
+  clearTimeout(checkpointTimer);
+  const gen = startGen;
+  // edited since this child was spawned: what's on disk isn't what it booted, and calling it good could be a lie
+  if (changeGen !== gen) return log("not recording a checkpoint: the code changed while this process was booting");
+  checkpointTimer = setTimeout(() => {
+    checkpointQueue = checkpointQueue.then(() => recordCheckpoint(me, gen)).catch((e) => log(`checkpoint failed; keeping the previous one: ${e.message}`));
+  }, CHECKPOINT_DELAY_MS);
+}
+
+/**
+ * Point refs/hq/last-good at the code this child booted, unless it has since gone away, or the watched code moved on.
+ * Files outside the watched dirs may have changed since the boot: they don't decide whether it boots, and a rollback leaves them alone.
+ */
+async function recordCheckpoint(me, gen) {
+  const stale = () => me !== child || !ready || safeMode || changeGen !== gen;
+  if (stale()) return;
+  const tree = await snapshotTree();
+  const previous = await resolveCommit(CHECKPOINT_REF);
+  if (previous && tree === (await gitOut(["rev-parse", `${previous}^{tree}`])).trim()) return;
+  await new Promise((r) => setTimeout(r, CHECKPOINT_SETTLE_MS));
+  if (stale()) return log("not recording a checkpoint: the code changed while it was being taken");
+  const commit = await commitTree(tree, await resolveCommit("HEAD"), `hq checkpoint ${new Date().toISOString()}`);
+  await gitOut(["update-ref", "-m", "hq checkpoint", CHECKPOINT_REF, commit]);
+  log(`checkpoint recorded: ${CHECKPOINT_REF} is ${commit.slice(0, 10)}`);
+}
+
+/** The text for HQ_ROLLBACK; null if there was nothing to undo; false if it failed. */
+async function rollBack(files) {
+  await checkpointQueue; // the snapshot of a process that just died must not land after this
+  const good = CHECKPOINT && hasCheckout() ? await resolveCommit(CHECKPOINT_REF) : null;
+  const scope = watch.map((d) => path.relative(root, d) || ".").filter((r) => r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r));
+  if (good && scope.length) {
+    try {
+      return await rollBackToCheckpoint(good, scope);
+    } catch (e) {
+      log(`rollback to ${CHECKPOINT_REF} failed: ${e.message}`);
+      return false;
+    }
+  }
+  if (CHECKPOINT && hasCheckout()) log(`no ${CHECKPOINT_REF} to go back to; stashing the changed files instead`);
+  const msg = `hq-autorevert ${new Date().toISOString()}`;
+  if (!(await git(["stash", "push", "--include-untracked", "-m", msg, "--", ...files]))) return false;
+  log(`rolled back ${files.length} file(s) changed by G.A.R.T.H. into git stash "${msg}"`);
+  return `Stashed as "${msg}" (git stash list; git stash show -p) — files: ${files.map((f) => path.relative(root, f)).join(", ")}`;
+}
+
+/**
+ * Put the code the child boots back as it was at the checkpoint: every path under the watched dirs that differs from it,
+ * whoever changed it, because going back on only some of them is how old and new code end up mixed. The rest of the
+ * tree (the web UI, docs) stays as it is: the checkpoint may be days old, and none of that decides whether HQ boots.
+ * Whole tree saved first, as a ref whose parent is the checkpoint, and nothing is changed if that fails. The real index
+ * isn't touched: restored files are written through a throwaway one.
+ */
+async function rollBackToCheckpoint(good, scope) {
+  const broken = await snapshotTree(2);
+  const out = await gitOut(["diff-tree", "-r", "-z", "--no-renames", "--name-status", good, broken, "--", ...scope]);
+  const fields = out.split("\0").filter(Boolean);
+  const added = [];
+  const restore = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) (fields[i] === "A" ? added : restore).push(fields[i + 1]);
+  if (!added.length && !restore.length) {
+    log(`the crash isn't from the code: it's the same as ${CHECKPOINT_REF}, so there's nothing to roll back`);
+    return null;
+  }
+  const saved = `${BROKEN_REF_PREFIX}${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  await gitOut(["update-ref", "-m", "hq rollback", saved, await commitTree(broken, good, `hq-autorevert: the code that crashed on boot`)]);
+  log(`saved the broken code as ${saved}`);
+  // files first, so a file that used to be a directory (or the reverse) has room
+  for (const f of added) {
+    fs.rmSync(path.join(root, f), { force: true });
+    pruneEmptyDirs(path.dirname(f));
+  }
+  if (restore.length) {
+    await withTempIndex(async (env) => {
+      await gitOut(["read-tree", good], { env });
+      await gitOut(["checkout-index", "--force", "-z", "--stdin"], { env, input: restore.join("\0") + "\0" });
+    });
+  }
+  const paths = [...restore, ...added];
+  log(`rolled back ${paths.length} file(s) to ${CHECKPOINT_REF}`);
+  const list = paths.slice(0, 40).join(", ") + (paths.length > 40 ? `, and ${paths.length - 40} more` : "");
+  return `Back on the last code that booted (${CHECKPOINT_REF}). The broken code is not in git stash: it is saved as ${saved} (git show ${saved}; to take a file back: git restore --source=${saved} -- <file>) — files: ${list}`;
+}
+
+/** Remove a directory left empty by a rollback, and its parents, up to the checkout. Anything else in one stays, and so does it. */
+function pruneEmptyDirs(rel) {
+  for (let d = rel; d && d !== "."; d = path.dirname(d)) {
+    try {
+      fs.rmdirSync(path.join(root, d));
+    } catch {
+      return;
+    }
+  }
 }
 
 function runTypecheck() {
@@ -623,7 +792,7 @@ function drain(me) {
 }
 
 async function maybeRestart() {
-  if (!pending || restarting || attempting) return;
+  if (!pending || restarting || attempting || rollingBack) return;
   if (!child) {
     const p = pending;
     pending = null;
