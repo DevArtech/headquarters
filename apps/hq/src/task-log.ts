@@ -18,8 +18,18 @@ const TAIL_CHUNK = 64 * 1024;
 /**
  * A task as saved. terminals: "type:ts" of its latest results and errors, so a re-sent one is still recognised after the
  * original has left the in-memory tail. Never sent to a UI.
+ * held: the result its agent is holding until the process closes, so the task can still finish with it if that agent is
+ * lost. heldSettled: it did finish that way, so the agent's real result, should one still come, isn't a second finish.
  */
-export type StoredTask = Task & { terminals?: string[] };
+export type StoredTask = Task & { terminals?: string[]; held?: HeldResult; heldSettled?: boolean };
+
+export interface HeldResult {
+  kind: "result" | "error";
+  text: string;
+}
+
+/** What a task finishes with when its agent is lost while holding a result: that result, and why it may not be the last word. */
+export const lostHeldText = (held: HeldResult) => `${held.text}\n\nWarning: this agent was lost while it was finishing, so its background work may not have ended.`;
 
 interface Rec {
   n: number;

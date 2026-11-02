@@ -75,6 +75,8 @@ export class Ops {
         const { agentId, text, allowedTools: sent } = args as OpArgs<"agent.send">;
         const l = this.live.get(agentId);
         if (!l) throw new Error(`no agent ${agentId} on this outpost`);
+        // resuming now would run a second process on the session, and its result would race the one being held
+        if (l.handle.holding) throw new Error("this agent is still finishing background work; send this again once its task has finished");
         const sid = l.handle.sessionId;
         if (!sid && l.agent.harness !== "shell") throw new Error("agent has no session id to resume");
         const emit = this.emitter(l.agent.taskId!, agentId);

@@ -59,7 +59,7 @@ export type Agent = z.infer<typeof Agent>;
 
 export const TaskEvent = z.object({
   ts: z.number(),
-  type: z.string(), // text | tool_use | tool_result | status | error | result
+  type: z.string(), // text | tool_use | tool_result | status | error | result | finishing (payload { kind, text }: a result held until the harness process closes)
   payload: z.unknown(),
 });
 export type TaskEvent = z.infer<typeof TaskEvent>;

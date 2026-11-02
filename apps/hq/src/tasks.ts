@@ -1,10 +1,16 @@
 import type { Agent, Harness, Lane, Task, TaskEvent } from "@hq/protocol";
 import { inferTopic, newId, taskTerms, termSimilarity } from "@hq/protocol";
 import type { Fleet } from "./fleet.js";
+import { lostHeldText, type HeldResult, type StoredTask } from "./task-log.js";
 import { PHONE_DEVICE_ID, type World } from "./world.js";
 
 /** After a reconnecting task's outpost says hello again: how long its agent has to show up alive or finish. */
 const RECONNECT_GRACE = 60_000;
+/**
+ * After an outpost's list of agents leaves out a task's agent that was holding a result: how long before the task finishes
+ * with what it has. The outpost sends what it buffered right after that list, so the real result would be here by then.
+ */
+const HELD_SETTLE = 5_000;
 /** How long a task stays reconnecting when its outpost never comes back. */
 const RECONNECT_TIMEOUT = 10 * 60_000;
 const ALIVE = new Set<Agent["status"]>(["starting", "running", "waiting"]);
@@ -79,6 +85,10 @@ export class Tasks {
   /** Running tasks being watched for silence, timed on HQ's clock: event times are the outpost's, which may differ. */
   private quiet = new Map<string, { updatedAt: number; since: number; warned: boolean }>();
   private silentMs = Number(process.env.GARTH_TASK_SILENT_MS) || 60 * 60_000; // read here: index.ts loads .env after its imports
+  /** Tasks holding a result whose agent an outpost's list left out: finished with that result unless something changes first. */
+  private heldTimers = new Map<string, NodeJS.Timeout>();
+  /** Tasks holding a result, and since when their outpost has been offline. */
+  private heldOffline = new Map<string, number>();
 
   constructor(private world: World, private fleet: Fleet) {
     world.on("agent.event", (m: { taskId: string; agentId: string; event: TaskEvent }) => this.onEvent(m));
@@ -90,6 +100,7 @@ export class Tasks {
       lastTick += gap;
       if (gap > Math.max(4 * every, 30_000)) for (const q of this.quiet.values()) q.since += gap;
       this.checkSilent();
+      this.checkHeldOffline();
     }, every).unref();
     // tasks left running on remote outposts when HQ went down (see World): wait for their outposts to report
     world.on("outpost.hello", (outpostId: string) => this.onOutpostHello(outpostId));
@@ -204,7 +215,7 @@ export class Tasks {
     const task = this.must(taskId);
     if (task.agentId) await this.fleet.request(task.outpostId, "agent.cancel", { agentId: task.agentId }).catch(() => {});
     task.status = "cancelled";
-    delete task.reconnectingSince;
+    delete task.reconnectingSince, delete task.held;
     task.updatedAt = Date.now();
     this.world.changed();
   }
@@ -218,7 +229,7 @@ export class Tasks {
     const task = this.must(taskId);
     if (task.agentId) await this.fleet.request(task.outpostId, "agent.cancel", { agentId: task.agentId }).catch(() => {});
     if (instruction?.trim()) task.instruction = instruction.trim();
-    delete task.agentId, delete task.result, delete task.error, delete task.reconnectingSince;
+    delete task.agentId, delete task.result, delete task.error, delete task.reconnectingSince, delete task.held, delete task.heldSettled;
     task.status = "queued";
     this.world.addEvent(task, { ts: Date.now(), type: "status", payload: "restarted" });
     task.updatedAt = Date.now();
@@ -230,9 +241,40 @@ export class Tasks {
     const task = this.must(taskId);
     if (!task.agentId) throw new Error("task has no agent");
     task.status = "running";
+    delete task.heldSettled; // a new run: its result is a finish of its own
     task.updatedAt = Date.now();
     this.world.changed();
     await this.fleet.request(task.outpostId, "agent.send", { agentId: task.agentId, text, ...(task.allowedTools?.length ? { allowedTools: task.allowedTools } : {}) });
+  }
+
+  /** An outpost that went away for good never reports its agents again: after RECONNECT_TIMEOUT, finish with the held result. */
+  private checkHeldOffline(now = Date.now()) {
+    for (const t of this.world.tasks.values()) {
+      if (!t.held || this.world.outposts.get(t.outpostId)?.status === "online") {
+        this.heldOffline.delete(t.id);
+        continue;
+      }
+      const since = this.heldOffline.get(t.id) ?? now;
+      this.heldOffline.set(t.id, since);
+      if (now - since >= RECONNECT_TIMEOUT) this.settleHeld(t.id);
+    }
+  }
+
+  private clearHeldTimer(taskId: string) {
+    clearTimeout(this.heldTimers.get(taskId));
+    this.heldTimers.delete(taskId);
+  }
+
+  /** Finish a task with the result its lost agent was holding, marked as such. False if it holds none. */
+  private settleHeld(taskId: string): boolean {
+    const task = this.world.tasks.get(taskId);
+    const held = task?.held;
+    if (!task || !held) return false;
+    this.heldOffline.delete(taskId);
+    this.onEvent({ taskId, agentId: task.agentId ?? "", event: { ts: Date.now(), type: held.kind, payload: lostHeldText(held) } });
+    task.heldSettled = true;
+    this.world.changed();
+    return true;
   }
 
   /**
@@ -261,6 +303,7 @@ export class Tasks {
   private onOutpostHello(outpostId: string) {
     clearTimeout(this.graceTimers.get(outpostId));
     this.graceTimers.delete(outpostId);
+    // a task holding a result needs no grace: the outpost's list of agents, just behind this hello, settles it (reclaim)
     if (![...this.world.tasks.values()].some((t) => t.outpostId === outpostId && t.status === "reconnecting")) return;
     const timer = setTimeout(() => {
       this.graceTimers.delete(outpostId);
@@ -278,7 +321,19 @@ export class Tasks {
   private reclaim(outpostId: string, agents: Agent[]) {
     let changed = false;
     for (const t of this.world.tasks.values()) {
-      if (t.outpostId !== outpostId || t.status !== "reconnecting") continue;
+      if (t.outpostId !== outpostId) continue;
+      if (t.held) {
+        // a restarted outpost lists nothing of what it was running, and has no real result to send: don't wait forever
+        const alive = agents.some((x) => x.id === t.agentId && ALIVE.has(x.status));
+        if (alive) this.clearHeldTimer(t.id);
+        else if (!this.heldTimers.has(t.id)) {
+          this.heldTimers.set(t.id, setTimeout(() => {
+            this.heldTimers.delete(t.id);
+            this.settleHeld(t.id);
+          }, HELD_SETTLE).unref());
+        }
+      }
+      if (t.status !== "reconnecting") continue;
       // a task still queued when HQ went down may have had its agent started without HQ hearing the id back
       const a = agents.find((x) => (t.agentId ? x.id === t.agentId : x.taskId === t.id));
       if (!a || !ALIVE.has(a.status)) continue;
@@ -298,6 +353,7 @@ export class Tasks {
   private lose(taskId: string, error: string) {
     const task = this.world.tasks.get(taskId);
     if (!task || task.status !== "reconnecting") return;
+    if (this.settleHeld(taskId)) return;
     task.status = "failed";
     task.error = error;
     delete task.reconnectingSince;
@@ -312,6 +368,7 @@ export class Tasks {
     if (!task || (task.agentId && agentId !== task.agentId)) return;
     // an outpost re-sends a result or error it can't be sure arrived (the link died around then): count it once
     if (this.world.isRepeatedTerminal(task, event)) return;
+    if (event.type === "finishing" && task.events.some((e) => e.type === "finishing" && e.ts === event.ts)) return; // re-sent the same way
     // a reconnecting task stays so on ordinary and status events (they may be buffered from an agent that has since
     // ended); its agent's listing (reclaim), a result or error event, or the grace period settles it
     if (task.status === "reconnecting") task.agentId ??= agentId;
@@ -327,15 +384,26 @@ export class Tasks {
       this.world.changed();
       return;
     }
+    // it already finished with what its agent was holding, and that agent turns out to be alive: this is the better text
+    // for the same finish, not a second one
+    const replacing = terminal && !!task.heldSettled;
+    if (terminal) delete task.held, delete task.heldSettled;
+    // the agent has spoken for itself: one that held a result is listed as done just before that result, which starts a timer
+    if (terminal || event.type === "finishing") this.clearHeldTimer(taskId);
 
     switch (event.type) {
       case "result":
         task.status = "done";
         task.result = String(event.payload ?? "");
+        if (replacing) delete task.error;
         break;
       case "error":
         task.status = "failed";
         task.error = String(event.payload ?? "");
+        if (replacing) delete task.result;
+        break;
+      case "finishing":
+        task.held = event.payload as HeldResult;
         break;
       case "status":
         if (task.status === "reconnecting") break; // buffered from before; reclaim decides whether it is still alive
@@ -345,10 +413,10 @@ export class Tasks {
     }
     if (task.status !== "reconnecting") delete task.reconnectingSince;
     this.world.changed();
-    if (task.status === "done" || task.status === "failed") this.world.emit("task.finished", task);
+    if (!replacing && (task.status === "done" || task.status === "failed")) this.world.emit("task.finished", task);
   }
 
-  private must(id: string): Task {
+  private must(id: string): StoredTask {
     const t = this.world.tasks.get(id);
     if (!t) throw new Error(`no task ${id}`);
     return t;

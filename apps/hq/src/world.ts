@@ -6,7 +6,7 @@ import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notificat
 import type { TaskEvent } from "@hq/protocol";
 import { Outpost as OutpostSchema, newId } from "@hq/protocol";
 import { ARCHIVE_AFTER, archiveTasks, capNotifications, dailyBackup, localDay, preMigrationBackup } from "./data-retention.js";
-import { MAX_EVENTS, TAIL_EVENTS, TaskLog, fsyncDir, isTerminal, rememberTerminal, terminalKey, type StoredTask } from "./task-log.js";
+import { MAX_EVENTS, TAIL_EVENTS, TaskLog, fsyncDir, isTerminal, lostHeldText, rememberTerminal, terminalKey, type StoredTask } from "./task-log.js";
 
 export interface BrainChoice {
   kind: GarthBrainKind;
@@ -86,7 +86,7 @@ const OUTPOST_MEMORY = 30 * 24 * 60 * 60_000;
 type RememberedOutpost = Omit<Outpost, "status" | "load" | "authRejected" | "authRejectedAt" | "usingPreviousToken">;
 
 interface Persisted {
-  tasks: Task[];
+  tasks: StoredTask[];
   notifications: Notification[];
   channels?: Array<Omit<Channel, "state">>;
   lastTurnChannel?: string;
@@ -117,7 +117,7 @@ export class World extends EventEmitter {
   /** The paired phone as the graph shows it (phone.ts). Not in `outposts`, so nothing there applies to it, and it is never saved. */
   phoneDevice?: Outpost;
   agents = new Map<string, Agent>();
-  tasks = new Map<string, Task>();
+  tasks = new Map<string, StoredTask>();
   notifications: Notification[] = [];
   channels = new Map<string, Channel>();
   /** G.A.R.T.H.'s reminders and recurring work (schedules.ts). */
@@ -185,8 +185,12 @@ export class World extends EventEmitter {
           // other outpost (the standalone hq-local included) it may still be going, so it waits for that outpost to
           // report back (Tasks settles it)
           if (t.status === "running" || t.status === "queued" || t.status === "reconnecting") {
-            if (t.outpostId === LOCAL_OUTPOST && opts.embeddedOutpost) t.status = "failed", (t.error = "HQ restarted"), delete t.reconnectingSince, (t.updatedAt = Date.now());
-            else if (t.status !== "reconnecting") t.status = "reconnecting", (t.reconnectingSince = Date.now()), (t.updatedAt = Date.now());
+            if (t.outpostId === LOCAL_OUTPOST && opts.embeddedOutpost) {
+              if (t.held?.kind === "result") t.status = "done", (t.result = lostHeldText(t.held));
+              else t.status = "failed", (t.error = t.held ? lostHeldText(t.held) : "HQ restarted");
+              if (t.held) t.heldSettled = true;
+              delete t.held, delete t.reconnectingSince, (t.updatedAt = Date.now());
+            } else if (t.status !== "reconnecting") t.status = "reconnecting", (t.reconnectingSince = Date.now()), (t.updatedAt = Date.now());
           }
           this.tasks.set(t.id, t);
         }
@@ -365,7 +369,7 @@ export class World extends EventEmitter {
 
   /** A task as anything outside HQ sees it: without what only dedupe needs, and counting the events it can actually return. */
   taskView(task: StoredTask): Task {
-    const { terminals: _t, ...rest } = task;
+    const { terminals: _t, held: _h, heldSettled: _s, ...rest } = task;
     return { ...rest, eventCount: Math.min(task.eventCount ?? task.events.length, MAX_EVENTS) };
   }
 

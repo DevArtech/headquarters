@@ -15,8 +15,8 @@ export { codeHash, codeManifest, isWatchedPath } from "./code.js";
 type AgentEventMsg = Extract<OutpostToHq, { type: "event" }>;
 /** Agent events kept while HQ is unreachable. */
 const MAX_BACKLOG = 2000;
-/** Events that end a task: never dropped from the backlog, and re-sent if HQ may have missed them. */
-const TERMINAL = new Set(["result", "error"]);
+/** Events that end a task, or that HQ needs to end it (a held result): never dropped from the backlog, and re-sent if HQ may have missed them. */
+const TERMINAL = new Set(["result", "error", "finishing"]);
 /** How long a ping to HQ may go unanswered before the socket is treated as dead. */
 const PONG_LIMIT = 30_000;
 /** Retries after HQ refuses the token: 5 s, 15 s, 45 s, 135 s, then every 5 minutes. */

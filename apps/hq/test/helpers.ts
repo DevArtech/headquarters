@@ -397,8 +397,8 @@ export class Sandbox {
   }
 
   /** Start a standalone outpost and wait until HQ shows it online. Returns the process and its id. */
-  async startOutpost(): Promise<{ proc: Proc; id: string }> {
-    const proc = this.start("apps/outpost", this.outpostEnv());
+  async startOutpost(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ proc: Proc; id: string }> {
+    const proc = this.start("apps/outpost", { ...this.outpostEnv(), ...extraEnv });
     const id = await this.outpostOnline(proc);
     return { proc, id };
   }
