@@ -6,11 +6,25 @@
  * JSON-RPC 2.0 on stdin/stdout and forwards tool calls to HQ's HTTP API, so the tool list and
  * implementations live in one place (apps/hq/src/garth.ts). No dependencies on purpose.
  */
+import fs from "node:fs";
 import readline from "node:readline";
 
 const API = process.env.HQ_API ?? "http://127.0.0.1:4800";
 const TOKEN = process.env.HQ_TOKEN ?? "dev-token";
-const headers = { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, "x-hq-channel": process.env.HQ_CHANNEL ?? "" };
+const base = { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, "x-hq-channel": process.env.HQ_CHANNEL ?? "" };
+// G.A.R.T.H.'s bridge key (apps/hq/src/secrets.ts): HQ writes a fresh one to its secrets directory at each boot and
+// tells only the bridges it spawns for G.A.R.T.H. where it is. It unlocks the Spotify and Signal tools. Read on
+// every request, so a restarted HQ's new key is picked up.
+const KEY_FILE = process.env.HQ_GARTH_KEY_FILE ?? "";
+function headers() {
+  let key = "";
+  try {
+    if (KEY_FILE) key = fs.readFileSync(KEY_FILE, "utf8").trim();
+  } catch {
+    /* no key: the integration tools stay hidden */
+  }
+  return key ? { ...base, "x-hq-garth-key": key } : base;
+}
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const reply = (id, result) => send({ id, result });
@@ -29,7 +43,7 @@ async function handle(msg) {
     case "ping":
       return reply(id, {});
     case "tools/list": {
-      const r = await fetch(`${API}/api/garth/tools`, { headers });
+      const r = await fetch(`${API}/api/garth/tools`, { headers: headers() });
       const tools = await r.json();
       return reply(id, { tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.input_schema })) });
     }
@@ -37,7 +51,7 @@ async function handle(msg) {
       try {
         const r = await fetch(`${API}/api/garth/tools/${encodeURIComponent(params.name)}`, {
           method: "POST",
-          headers,
+          headers: headers(),
           body: JSON.stringify(params.arguments ?? {}),
         });
         const j = await r.json();
