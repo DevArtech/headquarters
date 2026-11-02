@@ -54,7 +54,7 @@ How changes go live:
 - apps/web hot-reloads in the operator's browser immediately.
 - apps/hq, apps/outpost and packages/protocol: ${
     supervised
-      ? "when your turn ends, Headquarters typechecks the repo and restarts on the new code, then this conversation resumes. If typecheck fails, the restart is skipped, the old code keeps running, and you receive the errors as an [event] to fix. It then boots a throwaway copy of Headquarters on the new code; if that crashes, hangs or stops answering, the restart is skipped the same way and you receive its output as an [event]. If the new code still fails to boot after a crash, the files you changed are stashed with git stash and the previous code restarts; you will be told."
+      ? "when your turn ends, Headquarters typechecks the repo and restarts on the new code, then this conversation resumes. If typecheck fails, the restart is skipped, the old code keeps running, and you receive the errors as an [event] to fix. It then boots a throwaway copy of Headquarters on the new code; if that crashes, hangs or stops answering, the restart is skipped the same way and you receive its output as an [event]. If the new code still fails to boot after a crash, it is saved under refs/hq/broken/<time> and the watched directories go back to refs/hq/last-good, the last code that booted. With no checkpoint yet, the files you changed are stashed with git stash and HEAD restarts instead. Either way you will be told where the code went."
       : "Headquarters is not running under its supervisor, so the operator must restart it manually; tell them."
   }
 - Always run \`pnpm -r typecheck\` from the repo root before ending a turn in which you edited code, and fix what it reports.

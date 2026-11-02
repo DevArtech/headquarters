@@ -231,7 +231,7 @@ if (safeMode) announceSafeMode();
 if (process.env.HQ_ROLLBACK) {
   const info = process.env.HQ_ROLLBACK;
   world.notify({ level: "error", title: "Reverted a change that broke Headquarters", body: info.split("\n")[0] });
-  garth.event(world.lastTurnChannel, `Your last code change made Headquarters crash on startup, so it was rolled back and the previous code is running. ${info}\nInspect the stash, fix the problem, and reapply it.`);
+  garth.event(world.lastTurnChannel, `Your last code change made Headquarters crash on startup, so it was rolled back and the previous code is running. ${info}\nInspect the saved code named above (a ref under refs/hq/broken/, or a git stash if there was no checkpoint yet), fix the problem, and reapply it.`);
 } else if (process.env.HQ_RESTART_REASON) {
   // turns saved before the restart were queued again when Garth was created, so in each channel they run
   // before this report (and before anything new)
