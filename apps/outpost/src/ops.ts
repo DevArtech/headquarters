@@ -5,6 +5,7 @@ import path from "node:path";
 import type { Agent, Op, OpArgs, TaskEvent } from "@hq/protocol";
 import { newId } from "@hq/protocol";
 import { adapters, type RunHandle } from "./harness/index.js";
+import { codeManifest, rollbackCode, writeCode } from "./code.js";
 
 export interface OpsCtx {
   outpostId: string;
@@ -12,7 +13,7 @@ export interface OpsCtx {
   agentsChanged(agents: Agent[]): void;
 }
 
-interface Live { agent: Agent; handle: RunHandle }
+interface Live { agent: Agent; handle: RunHandle; allowedTools?: string[] }
 
 /** Everything an Outpost can be asked to do, keyed by op. */
 export class Ops {
@@ -59,7 +60,7 @@ export class Ops {
         const adapter = adapters[a.harness];
         const agentId = newId("a_");
         const emit = this.emitter(a.taskId, agentId);
-        const opts = { agentId, taskId: a.taskId, instruction: a.instruction, cwd: a.cwd ? expand(a.cwd) : undefined };
+        const opts = { agentId, taskId: a.taskId, instruction: a.instruction, cwd: a.cwd ? expand(a.cwd) : undefined, allowedTools: a.allowedTools };
         let handle: RunHandle;
         if (a.lane === "cloud") {
           if (!adapter.runCloud) throw new Error(`${a.harness} has no cloud lane on this outpost yet`);
@@ -67,18 +68,20 @@ export class Ops {
         } else {
           handle = adapter.run(opts, emit);
         }
-        this.track(agentId, a.taskId, a.harness, a.lane, handle);
+        this.track(agentId, a.taskId, a.harness, a.lane, handle, undefined, a.allowedTools);
         return { agentId };
       }
       case "agent.send": {
-        const { agentId, text } = args as OpArgs<"agent.send">;
+        const { agentId, text, allowedTools: sent } = args as OpArgs<"agent.send">;
         const l = this.live.get(agentId);
         if (!l) throw new Error(`no agent ${agentId} on this outpost`);
         const sid = l.handle.sessionId;
         if (!sid && l.agent.harness !== "shell") throw new Error("agent has no session id to resume");
         const emit = this.emitter(l.agent.taskId!, agentId);
-        const handle = adapters[l.agent.harness].send(sid ?? "", text, { agentId, taskId: l.agent.taskId! }, emit);
-        this.track(agentId, l.agent.taskId!, l.agent.harness, l.agent.lane, handle, l.agent.startedAt);
+        // a follow-up keeps the run's extra tools (an older HQ doesn't send them)
+        const allowedTools = sent ?? l.allowedTools;
+        const handle = adapters[l.agent.harness].send(sid ?? "", text, { agentId, taskId: l.agent.taskId!, allowedTools }, emit);
+        this.track(agentId, l.agent.taskId!, l.agent.harness, l.agent.lane, handle, l.agent.startedAt, allowedTools);
         return { ok: true };
       }
       case "agent.cancel": {
@@ -90,6 +93,13 @@ export class Ops {
         const { harness } = args as OpArgs<"cloud.list">;
         return (await adapters[harness].listCloud?.()) ?? [];
       }
+      // update_outpost: always this outpost's own checkout, never a path HQ names
+      case "files.manifest":
+        return codeManifest();
+      case "files.write":
+        return writeCode(args as OpArgs<"files.write">);
+      case "files.rollback":
+        return rollbackCode(args as OpArgs<"files.rollback">);
       default:
         throw new Error(`unsupported op ${op}`);
     }
@@ -110,11 +120,11 @@ export class Ops {
     };
   }
 
-  private track(agentId: string, taskId: string, harness: Agent["harness"], lane: Agent["lane"], handle: RunHandle, startedAt = Date.now()) {
+  private track(agentId: string, taskId: string, harness: Agent["harness"], lane: Agent["lane"], handle: RunHandle, startedAt = Date.now(), allowedTools?: string[]) {
     const prev = this.live.get(agentId);
     const agent: Agent = prev?.agent ?? { id: agentId, outpostId: this.ctx.outpostId, taskId, harness, lane, status: "starting", startedAt, updatedAt: Date.now() };
     agent.status = "starting";
-    this.live.set(agentId, { agent, handle });
+    this.live.set(agentId, { agent, handle, allowedTools });
     this.ctx.agentsChanged(this.agents());
     handle.done.then(() => {
       // keep finished agents visible briefly so the graph can show the handoff, then drop them

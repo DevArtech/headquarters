@@ -8,7 +8,8 @@ export type Harness = z.infer<typeof Harness>;
 export const Lane = z.enum(["local", "cloud"]);
 export type Lane = z.infer<typeof Lane>;
 
-export const TaskStatus = z.enum(["queued", "running", "needs_input", "done", "failed", "cancelled"]);
+// reconnecting: HQ restarted while the task ran on a remote outpost; waiting for that outpost to report back
+export const TaskStatus = z.enum(["queued", "running", "needs_input", "reconnecting", "done", "failed", "cancelled"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
 
 export const AgentStatus = z.enum(["starting", "running", "waiting", "done", "failed"]);
@@ -33,6 +34,12 @@ export const Outpost = z.object({
   lastSeen: z.number(),
   embedded: z.boolean().default(false),
   load: z.number().optional(),
+  root: z.string().optional(), // absolute path of the outpost's Headquarters checkout (unset: outpost predates update_outpost)
+  codeHash: z.string().optional(), // hash of the outpost's code files (see apps/outpost/src/code.ts), compared with HQ's own
+  // set by HQ, never by the outpost: HQ refused its websocket because its HQ_TOKEN doesn't match (cleared when it connects again)
+  authRejected: z.boolean().optional(),
+  authRejectedAt: z.number().optional(), // last refusal
+  usingPreviousToken: z.boolean().optional(), // connected with HQ_TOKEN_PREVIOUS: still to be moved to the current token
 });
 export type Outpost = z.infer<typeof Outpost>;
 
@@ -65,6 +72,7 @@ export const Task = z.object({
   harness: Harness,
   lane: Lane,
   cwd: z.string().optional(),
+  allowedTools: z.array(z.string()).optional(), // extra tools / permission rules for its agent, e.g. "Bash(pnpm install:*)" (reused by restarts and follow-ups)
   status: TaskStatus,
   createdBy: z.enum(["user", "garth"]),
   createdAt: z.number(),
@@ -76,7 +84,9 @@ export const Task = z.object({
   fromOperator: z.boolean().optional(), // the operator asked for it, so it hangs off G.A.R.T.H. too (unset: parentless, or following up a task that didn't fail)
   result: z.string().optional(),
   error: z.string().optional(),
-  events: z.array(TaskEvent),
+  reconnectingSince: z.number().optional(), // while reconnecting: when HQ came back up and lost sight of it
+  events: z.array(TaskEvent), // in UI snapshots only the most recent few; the full list is GET /api/tasks/:id/events
+  eventCount: z.number().optional(), // UI snapshots: how many events the task has in all (unset in saved state)
 });
 export type Task = z.infer<typeof Task>;
 
@@ -122,7 +132,19 @@ export interface Settings {
   voice?: string; // Kokoro voice id (unset = GARTH_VOICE)
   voiceSpeed?: number; // 0.5–2 (unset = GARTH_VOICE_SPEED)
   voiceOn: boolean; // whether speech starts on when the page loads
+  pushEnabled?: boolean; // phone (Web Push) notifications at all (unset = on)
+  pushLevels?: PushLevel[]; // which notifications reach the phone (unset = DEFAULT_PUSH_LEVELS)
+  quietHours?: { start: string; end: string }; // local "HH:MM"; inside them only errors and decisions push
+  // G.A.R.T.H. calling the operator (apps/hq/src/twilio.ts). Only an operator's own turn can change these, never POST /api/settings
+  callOnFailure?: boolean; // an [event] turn about a failed task may call (unset = no)
+  callMinIntervalMinutes?: number; // at least this long between calls (unset = 5)
+  callsPerDay?: number; // at most this many calls in any 24 hours (unset = 6)
 }
+
+/** What a phone notification can be: a notification level, a decision request or a scheduled reminder. */
+export const PushLevel = z.enum(["error", "warn", "decision", "reminder", "success", "info"]);
+export type PushLevel = z.infer<typeof PushLevel>;
+export const DEFAULT_PUSH_LEVELS: PushLevel[] = ["error", "warn", "decision", "reminder"];
 
 // ───────────────────── generative UI ─────────────────────
 
@@ -183,15 +205,35 @@ export interface ChannelView {
   surfaces: Surface[]; // panels G.A.R.T.H. has on screen in this channel, newest first
 }
 
+/**
+ * Something G.A.R.T.H. asked to be woken for (apps/hq/src/schedules.ts). Exactly one timing is set:
+ * `at` (one-off), `everyMinutes` (interval) or `dailyAt` ("HH:MM", HQ machine's local time).
+ */
+export interface Schedule {
+  id: string;
+  channelId: string;
+  note: string; // what to do when it fires, as an instruction to G.A.R.T.H.'s future self
+  createdAt: number;
+  at?: number;
+  everyMinutes?: number;
+  dailyAt?: string;
+  weekdaysOnly?: boolean; // dailyAt only
+  taskId?: string;
+  lastFiredAt?: number;
+  nextAt: number;
+  noCall?: boolean; // not set by the operator's own turn (a task's event, say), so its firing can't call the operator
+}
+
 /** Full world snapshot pushed to the UI on every change. */
 export interface Snapshot {
   hq: { id: string; name: string; startedAt: number };
   outposts: Outpost[];
   agents: Agent[];
-  tasks: Task[];
+  tasks: Task[]; // each with only its last few events, and eventCount
   notifications: Notification[];
   garth: { state: GarthState; channels: ChannelView[]; brains: GarthBrainKind[]; speaker?: string }; // speaker: the page that reads replies aloud
   settings: Settings; // channels: most recently active first; brains: available here
+  schedules?: Schedule[]; // soonest first
 }
 
 // ───────────────────── Outpost ⇄ HQ wire protocol ─────────────────────
@@ -208,11 +250,23 @@ export const Ops = {
       lane: Lane,
       instruction: z.string(),
       cwd: z.string().optional(),
+      allowedTools: z.array(z.string()).optional(), // extra tools / permission rules on top of the harness defaults (claude only; older outposts ignore it)
     }),
   },
-  "agent.send": { args: z.object({ agentId: z.string(), text: z.string() }) },
+  // allowedTools: the task's extra rules again, for a follow-up on an outpost that no longer remembers them
+  "agent.send": { args: z.object({ agentId: z.string(), text: z.string(), allowedTools: z.array(z.string()).optional() }) },
   "agent.cancel": { args: z.object({ agentId: z.string() }) },
   "cloud.list": { args: z.object({ harness: Harness }) },
+  // update_outpost (apps/hq/src/deploy.ts). Paths are relative to the outpost's own checkout root and limited to its code files.
+  "files.manifest": { args: z.object({}) }, // → { [relativePath]: sha1 }
+  "files.write": {
+    args: z.object({
+      deployId: z.string(), // a new id starts a new backup set (the previous deploy's .bak files are dropped)
+      files: z.array(z.object({ path: z.string(), content: z.string(), sha1: z.string() })), // content: base64
+      remove: z.array(z.string()).optional(), // only under apps/outpost/src and packages/protocol/src
+    }),
+  },
+  "files.rollback": { args: z.object({ scope: z.enum(["deps", "source", "all"]), dryRun: z.boolean().optional() }) },
 } as const;
 export type Op = keyof typeof Ops;
 export type OpArgs<K extends Op> = z.infer<(typeof Ops)[K]["args"]>;
@@ -258,7 +312,11 @@ export type HqToUi =
   | { type: "snapshot"; state: Snapshot }
   | { type: "garth.delta"; channelId: string; text: string }
   | { type: "garth.activity"; channelId: string; text: string }
-  | { type: "task.event"; taskId: string; event: TaskEvent };
+  // G.A.R.T.H. is reading from this task or outpost: a pulse runs down the lanes to it
+  | { type: "garth.reach"; targetId: string }
+  | { type: "task.event"; taskId: string; event: TaskEvent }
+  // an outpost's heartbeat, without a snapshot: keeps the orb's heartbeat flash and load live between snapshots
+  | { type: "outpost.beat"; outpostId: string; lastSeen: number; load?: number };
 
 // ───────────────────── helpers ─────────────────────
 

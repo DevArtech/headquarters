@@ -7,6 +7,8 @@ export interface RunOpts {
   taskId: string;
   instruction: string;
   cwd?: string;
+  /** extra tools or permission rules to allow for this task, on top of the harness defaults (claude only) */
+  allowedTools?: string[];
 }
 
 export interface RunHandle {
