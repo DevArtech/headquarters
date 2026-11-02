@@ -64,6 +64,32 @@ export async function enablePush(ask = true): Promise<PushState> {
   return "enabled";
 }
 
+/**
+ * The push service can end a subscription (HQ then drops it) while the browser still holds the dead one, and nothing
+ * would ever tell the operator. So when the app opens or comes back to the front, a device that HQ no longer knows gets a
+ * fresh subscription. A device with no subscription chose that, or never enabled it: it's left alone.
+ */
+let lastPushCheck = 0;
+async function keepPushAlive() {
+  if (!window.isSecureContext || !supported() || Notification.permission !== "granted") return;
+  if (Date.now() - lastPushCheck < 10 * 60_000) return;
+  lastPushCheck = Date.now();
+  const reg = await registration();
+  const sub = await reg.pushManager.getSubscription();
+  if (!sub) return;
+  const { known } = (await post("/api/push/check", { endpoint: sub.endpoint })) as { known: boolean };
+  if (known) return;
+  console.warn("[push] HQ no longer holds this device's subscription: renewing it");
+  await sub.unsubscribe().catch(() => {});
+  await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(((await fetch("/api/push/key").then((r) => r.json())) as { publicKey: string }).publicKey) })
+    .then((fresh) => post("/api/push/subscribe", fresh.toJSON()));
+}
+export function watchPush() {
+  const check = () => void keepPushAlive().catch((e) => console.warn("[push] renewal:", e?.message ?? e));
+  check();
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && check());
+}
+
 export async function disablePush(): Promise<PushState> {
   const sub = await (await registration()).pushManager.getSubscription().catch(() => null);
   if (sub) {

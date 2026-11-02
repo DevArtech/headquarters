@@ -326,7 +326,7 @@ export const TOOLS: Tool[] = [
   {
     name: "spotify_connect",
     description:
-      "Set up Spotify: returns a sign-in URL. Show it to the operator (show_ui, as a link or text) and tell them it must be opened in a browser on the Headquarters Mac itself, since Spotify sends them back to that machine's loopback address. It's valid for 10 minutes, once. When they've signed in, Headquarters posts a 'Spotify connected' notification.",
+      "Set up Spotify: returns a sign-in URL. Show it to the operator (show_ui, as a link or text) and tell them it must be opened in a browser on the Headquarters machine itself, since Spotify sends them back to that machine's loopback address. It's valid for 10 minutes, once. When they've signed in, Headquarters posts a 'Spotify connected' notification.",
     input_schema: { type: "object", properties: {} },
   },
   {
@@ -799,7 +799,8 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
           // posted while a schedule fires, it's a reminder: it reaches the phone even at info or success
           { ...(typeof input.push === "boolean" ? { push: input.push } : {}), reminder: !!turnCause.get(ctx.channelId)?.scheduled },
         );
-        return "posted";
+        // say so plainly when it can't reach the phone: a "posted" that only reached the inbox has misled the operator before
+        return world.push.subscriptions.length ? "posted" : "posted to the inbox only: NO phone is subscribed to notifications, so it did NOT reach the phone. Tell the operator.";
       case "schedule": {
         // this tool needs only HQ_TOKEN and runs in any turn, and a [scheduled] turn may call the operator: one set
         // anywhere but the operator's own G.A.R.T.H. turn is marked, or it would launder a task's request into a call
@@ -831,7 +832,7 @@ export function createToolRunner(world: World, fleet: Fleet, tasks: Tasks, brain
         return { spotify: sp, signal: sg, phone: phone.summary(), twilio: twilio.summary() };
       }
       case "spotify_connect":
-        return { ...spotify.connectUrl(ctx.channelId), note: "The operator must open this on the Headquarters Mac; it works once, for 10 minutes." };
+        return { ...spotify.connectUrl(ctx.channelId), note: "The operator must open this on the Headquarters machine; it works once, for 10 minutes." };
       case "spotify_status":
         return spotify.status();
       case "gate_open":

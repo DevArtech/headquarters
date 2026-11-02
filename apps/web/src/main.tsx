@@ -6,7 +6,7 @@ import "./styles.css";
 import { App } from "./App";
 import { connect } from "./store";
 import { applyOff, runDiag } from "./diag";
-import { openLaunchLink, registerServiceWorker } from "./push";
+import { openLaunchLink, registerServiceWorker, watchPush } from "./push";
 
 connect();
 const params = new URLSearchParams(location.search);
@@ -14,6 +14,7 @@ if (params.get("off")) applyOff(params.get("off")!.split(","));
 if (params.has("diag")) runDiag();
 // phone notifications: the service worker, and the task or inbox a tapped notification opened this page on
 registerServiceWorker();
+watchPush();
 openLaunchLink();
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

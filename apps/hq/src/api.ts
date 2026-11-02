@@ -261,6 +261,11 @@ export function startApi({ world, fleet, tasks, garth, port, hostname, token, pr
       return { ok: true, deviceLabel: rec.deviceLabel, devices: push.listSubscriptions(rec.endpoint) };
     });
   });
+  // whether HQ still holds this device's subscription: the push service can drop one (410) while the browser still believes in it
+  app.post("/api/push/check", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { endpoint?: string };
+    return c.json({ known: !!body.endpoint && push.listSubscriptions(body.endpoint).some((s) => s.thisDevice) });
+  });
   app.post("/api/push/unsubscribe", async (c) => {
     const { endpoint } = await c.req.json<{ endpoint?: string }>().catch(() => ({}) as { endpoint?: string });
     return json(c, () => ({ ok: true, removed: push.unsubscribe(endpoint) }));
