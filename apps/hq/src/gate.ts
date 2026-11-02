@@ -1,19 +1,19 @@
 /**
- * The operator's apartment gate, through the MyQ Community app in an Android emulator on this Mac. MyQ has no usable
+ * The operator's apartment gate, through the MyQ Community app in an Android emulator on this machine. MyQ has no usable
  * API, and the operator's phone can't be automated while it's locked, so the emulator keeps a screen of its own.
  *
  * One tap opens a real, shared gate with no confirmation. So: only this exact gate, its button read from the screen
  * within the last minute and a half with MyQ still in front; one tap per request; at most one press a minute. The tool's gating in garth-tools.ts keeps it to turns the
  * operator started while present, never a task, an event or a schedule.
  */
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 
 export const GATE_NAME = "Example Gate";
 const PACKAGE = "com.chamberlain.myq.community";
-const ADB = process.env.HQ_ADB ?? path.join(os.homedir(), "Library/Android/sdk/platform-tools/adb");
-const DEVICE = process.env.HQ_GATE_DEVICE ?? "emulator-5554";
+/** Android Studio's place on a Mac. Elsewhere, the PATH: a service under WSL hasn't Windows' on it, so it needs HQ_ADB. */
+export const defaultAdb = (platform: string = process.platform, home = os.homedir()) => (platform === "darwin" ? path.join(home, "Library/Android/sdk/platform-tools/adb") : "adb");
 
 export interface GateButton { name: string; status: string; x: number; y: number }
 
@@ -43,11 +43,41 @@ export function findGate(xml: string, name = GATE_NAME): GateButton | null {
   return { name, status: status ? attr(status, "text") : "unknown", x: Math.round((box.l + box.r) / 2), y: Math.round((box.t + box.b) / 2) };
 }
 
-function adb(...args: string[]): Promise<string> {
+/** Windows' adb.exe ends its lines with carriage returns. */
+export const cleanAdbOutput = (out: string) => out.replace(/\r/g, "");
+
+/**
+ * spawn, not execFile: execFile ignores a stdio option and always gives the child a stdin pipe, and adb.exe through WSL
+ * interop consumes stdin. No shell at either end: an argument with a pipe in it reaches the device's shell whole.
+ */
+export function runAdb(bin: string, args: string[], { timeout = 20_000, maxBuffer = 8 * 1024 * 1024 } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(ADB, ["-s", DEVICE, ...args], { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(out)));
+    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      finish();
+    };
+    // Doesn't wait for the close: something adb started may hold the pipe open long after it's killed.
+    const giveUp = (why: string) => {
+      child.kill();
+      settle(() => reject(new Error(why)));
+    };
+    const timer = setTimeout(() => giveUp(`adb timed out after ${timeout} ms`), timeout);
+    child.stdout.setEncoding("utf8").on("data", (d: string) => {
+      out += d;
+      if (out.length > maxBuffer) giveUp("adb's output was too long");
+    });
+    child.on("error", (e) => settle(() => reject(e)));
+    child.on("close", (code, signal) => settle(() => (code === 0 ? resolve(cleanAdbOutput(out)) : reject(new Error(`adb exited (${signal ?? code})`)))));
   });
 }
+
+// Read on each call: index.ts imports this file before it loads .env, which is the only place a service's settings can be.
+const adb = (...args: string[]) => runAdb(process.env.HQ_ADB ?? defaultAdb(), ["-s", process.env.HQ_GATE_DEVICE ?? "emulator-5554", ...args]);
 
 /** Words on the screen, not the dump's attributes: every node has password="false". */
 export const asksForLogin = (xml: string) => /\b(?:text|content-desc)="[^"]*(?:sign in|log in|password)[^"]*"/i.test(xml);
@@ -98,7 +128,7 @@ export async function gateOpen(now = Date.now()) {
   let found: GateButton | null = ready && now - ready.at < READY_MS && (await isInFront()) ? ready.gate : null;
   if (!found) {
     const state = await adb("get-state").catch(() => "");
-    if (state.trim() !== "device") return fail("The Android emulator isn't running on the Mac, so I can't reach MyQ.");
+    if (state.trim() !== "device") return fail("The Android emulator isn't running on the Headquarters machine, so I can't reach MyQ.");
     await adb("shell", "input", "keyevent", "KEYCODE_WAKEUP").catch(() => {});
     await adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1").catch(() => {});
     for (let attempt = 0; attempt < 5 && !found; attempt++) {
