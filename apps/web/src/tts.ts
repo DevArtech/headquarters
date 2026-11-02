@@ -27,10 +27,14 @@ const ended = () => ((active = Math.max(0, active - 1)), emit());
 /** Strip what reads badly aloud: markdown, code, URLs. */
 function speakable(s: string) {
   return speakName(s)
-    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/^\s*\|.*$/gm, " ") // a table is for reading, not hearing
+    .replace(/^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|-{3,}\s*$)/gm, "") // list markers, horizontal rules
     .replace(/`([^`]*)`/g, "$1")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/https?:\/\/\S+/g, "a link")
-    .replace(/[*_#>|~]+/g, "")
+    .replace(/[*#>|~]+/g, "")
+    .replace(/(^|\s)_+|_+(?=\s|[.,;:!?]|$)/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -178,7 +182,11 @@ export const tts = {
   feed(text: string) {
     if (!enabled) return;
     // rewrite the name before splitting, so "G.A.R.T.H. is…" isn't cut at its dots
-    buffer = speakName(buffer + text);
+    // code blocks aren't spoken: drop finished ones, and hold back from one still arriving
+    buffer = speakName(buffer + text).replace(/```[\s\S]*?```/g, " ");
+    const open = buffer.indexOf("```");
+    const held = open < 0 ? "" : buffer.slice(open);
+    if (open >= 0) buffer = buffer.slice(0, open);
     for (;;) {
       const m = buffer.match(/^[\s\S]*?(?:[.!?…:;](?=\s)|\n)/);
       if (!m || m[0].trim().length < 2) break;
@@ -187,6 +195,7 @@ export const tts = {
       speak(m[0]);
       buffer = buffer.slice(m[0].length);
     }
+    buffer += held;
   },
   /** Speak whatever is left (end of a message). */
   flush() {
@@ -215,6 +224,10 @@ export const tts = {
   },
   get enabled() {
     return enabled;
+  },
+  /** Speaking, or still fetching something to say. */
+  get busy() {
+    return inflight.size > 0 || sources.size > 0 || active > 0;
   },
   get engine() {
     return engine;

@@ -1,6 +1,21 @@
 import { useEffect, useState } from "react";
-import { fromGarth, lineageKind, parentIdsOf, type Harness, type Outpost, type Task } from "@hq/protocol";
-import { post, useStore } from "../store";
+import { fromGarth, lineageKind, parentIdsOf, type Harness, type Outpost, type Task, type TaskEvent } from "@hq/protocol";
+import { onTaskEvent, post, useStore } from "../store";
+
+/** The operator's phone (PHONE_DEVICE_ID in apps/hq/src/world.ts): only G.A.R.T.H. can use it, so no files and no dispatch here. */
+const PHONE_DEVICE = "hq-phone";
+
+function PhoneView({ o }: { o: Outpost }) {
+  return (
+    <div className="inspector">
+      <div className="h">{o.name}</div>
+      <Row k="status" v={o.status} />
+      {o.status !== "online" && <Row k="last seen" v={new Date(o.lastSeen).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} />}
+      <Row k="device" v="phone (G.A.R.T.H. only)" />
+      <Row k="harnesses" v="none" />
+    </div>
+  );
+}
 
 export function Inspector() {
   const state = useStore((s) => s.state);
@@ -8,6 +23,7 @@ export function Inspector() {
   if (!state || !sel || sel.kind === "hq") return null;
   if (sel.kind === "outpost") {
     const o = state.outposts.find((x) => x.id === sel.id);
+    if (o?.id === PHONE_DEVICE) return <PhoneView o={o} />;
     return o ? <OutpostView o={o} /> : null;
   }
   if (sel.kind === "task") {
@@ -25,17 +41,59 @@ export function Inspector() {
 
 const Row = ({ k, v }: { k: string; v: string }) => <div className="row"><span>{k}</span><b>{v}</b></div>;
 
+const MAX_EVENTS = 500; // HQ keeps at most this many per task (apps/hq/src/tasks.ts)
+const evKey = (e: TaskEvent) => `${e.ts}|${e.type}|${JSON.stringify(e.payload ?? null)}`;
+
+/**
+ * A task's full event list: snapshots carry only its latest few, so fetch the list when the task is opened and
+ * append live `task.event`s after it. Refetched when the snapshot's count disagrees (e.g. a restart's marker,
+ * which isn't sent live). Until the fetch lands, the snapshot's few are shown.
+ */
+function useTaskEvents(t: Task): TaskEvent[] {
+  const [full, setFull] = useState<{ id: string; events: TaskEvent[] } | null>(null);
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    let loaded: TaskEvent[] | null = null;
+    const early: TaskEvent[] = []; // live events that arrive while the fetch is in flight
+    let gone = false;
+    const off = onTaskEvent((id, e) => {
+      if (id !== t.id) return;
+      if (!loaded) return void early.push(e);
+      loaded = [...loaded, e].slice(-MAX_EVENTS);
+      setFull({ id: t.id, events: loaded });
+    });
+    fetch(`/api/tasks/${encodeURIComponent(t.id)}/events`)
+      .then((r) => (r.ok ? (r.json() as Promise<{ events: TaskEvent[] }>) : Promise.reject(new Error(r.statusText))))
+      .then(({ events }) => {
+        if (gone) return;
+        // an early event may already be in the fetched list
+        const have = new Set(events.slice(-early.length - 5).map(evKey));
+        loaded = [...events, ...early.filter((e) => !have.has(evKey(e)))].slice(-MAX_EVENTS);
+        setFull({ id: t.id, events: loaded });
+      })
+      .catch(() => {}); // keep showing the snapshot's few
+    return () => ((gone = true), off());
+  }, [t.id, nonce]);
+  const mine = full?.id === t.id ? full.events : null;
+  // out of step with HQ (an event that wasn't sent live): fetch again
+  useEffect(() => {
+    if (mine && t.eventCount !== undefined && mine.length !== t.eventCount) setNonce((n) => n + 1);
+  }, [t.eventCount]);
+  return mine ?? t.events;
+}
+
 function TaskView({ t, all }: { t: Task; all: Task[] }) {
   const [reply, setReply] = useState("");
+  const events = useTaskEvents(t);
   const select = useStore((s) => s.select);
   // its lineage: the tasks it came from (none: G.A.R.T.H. started it), and the tasks it led to
   const parents = parentIdsOf(t).flatMap((id) => all.find((x) => x.id === id) ?? []);
   const children = all.filter((x) => parentIdsOf(x).includes(t.id));
-  const active = t.status === "running" || t.status === "needs_input" || t.status === "queued";
+  const active = t.status === "running" || t.status === "needs_input" || t.status === "queued" || t.status === "reconnecting";
   return (
     <div className="inspector">
       <div className="h">{t.title}</div>
-      <Row k="status" v={t.status} />
+      <Row k="status" v={t.status === "reconnecting" ? "reconnecting — HQ restarted; waiting for its outpost" : t.status} />
       <Row k="cloud" v={t.topic ?? "—"} />
       <Row k="where" v={`${t.harness} · ${t.lane}`} />
       <Row k="cwd" v={t.cwd ?? "~"} />
@@ -52,9 +110,9 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
       <pre>{t.instruction}</pre>
       {t.result && <><div className="row"><span>result</span></div><pre>{t.result}</pre></>}
       {t.error && <><div className="row"><span>error</span></div><pre style={{ color: "var(--red)" }}>{t.error}</pre></>}
-      <div className="row"><span>events ({t.events.length})</span></div>
+      <div className="row"><span>events ({Math.max(events.length, t.eventCount ?? 0)})</span></div>
       <div className="events">
-        {t.events.slice(-60).map((e, i) => (
+        {events.slice(-60).map((e, i) => (
           <div key={i} className={`ev ${e.type}`}><span className="k">{e.type}</span>{fmt(e.payload)}</div>
         ))}
       </div>
@@ -62,7 +120,7 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
         <div className="form">
           <textarea placeholder="Send a follow-up to this agent…" value={reply} onChange={(e) => setReply(e.target.value)} />
           <div className="actions">
-            <button className="btn" disabled={!reply.trim() || !t.agentId} onClick={() => (post(`/api/tasks/${t.id}/send`, { text: reply }).catch((e) => alert(e.message)), setReply(""))}>Send</button>
+            <button className="btn" disabled={!reply.trim() || !t.agentId || t.status === "reconnecting"}onClick={() => (post(`/api/tasks/${t.id}/send`, { text: reply }).catch((e) => alert(e.message)), setReply(""))}>Send</button>
             <button className="btn danger" onClick={() => post(`/api/tasks/${t.id}/cancel`)}>Cancel</button>
           </div>
         </div>
@@ -83,7 +141,8 @@ function OutpostView({ o }: { o: Outpost }) {
   return (
     <div className="inspector">
       <div className="h">{o.name}</div>
-      <Row k="status" v={o.status} />
+      <Row k="status" v={o.authRejected && o.status !== "online" ? "token rejected" : o.status} />
+      {o.status !== "online" && <Row k="last seen" v={new Date(o.lastSeen).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} />}
       <Row k="platform" v={o.platform} />
       <Row k="harnesses" v={o.harnesses.map((h) => `${h.id}${h.available ? "" : " (missing)"}`).join(", ")} />
       <div className="row"><span>files</span><b>{dir}</b></div>

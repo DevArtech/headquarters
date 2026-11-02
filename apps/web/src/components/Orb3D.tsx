@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef } from "react";
 import * as THREE from "three";
 import type { GarthBrainKind } from "@hq/protocol";
-import { deriveVitals, ORB_KEY, type Vitals } from "../orb-vitals";
+import { deriveVitals, type Vitals } from "../orb-vitals";
 import { activeChannelOf, useStore } from "../store";
 import { readVoice } from "../tts";
 
@@ -337,9 +337,7 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
     const bandCanvas = document.createElement("canvas");
     bandCanvas.width = 2048;
     bandCanvas.height = 64;
-    const legendTex = keep(new THREE.CanvasTexture(bandCanvas));
-    legendTex.wrapS = THREE.RepeatWrapping;
-    legendTex.repeat.x = -1; // read left-to-right from outside
+    const legendTex = keep(new THREE.CanvasTexture(bandCanvas)); // cylinder UVs already read left-to-right from outside
     let tickerShown = "";
     const drawTicker = (text: string) => {
       const g = bandCanvas.getContext("2d")!;
@@ -729,5 +727,5 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
     };
   }, [size]);
 
-  return <div ref={host} className="orb" title={ORB_KEY} style={{ width: size, height: size }} />;
+  return <div ref={host} className="orb" style={{ width: size, height: size }} />;
 });

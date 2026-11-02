@@ -111,7 +111,7 @@ function Block({ b, channelId }: { b: UiBlock; channelId: string }) {
       );
     }
     case "code":
-      return <pre className="ui-code" data-lang={b.language}>{b.code}</pre>;
+      return <CodeBlock code={b.code} language={b.language} />;
     case "task":
       return <TaskCard id={b.taskId} />;
     case "actions":
@@ -132,6 +132,48 @@ function inline(text: string): ReactNode {
 
 const cell = (v: unknown) => (v === null || v === undefined ? "—" : typeof v === "boolean" ? (v ? "✓" : "✗") : typeof v === "number" ? fmtNum(v) : String(v));
 const fmtNum = (n: number) => (Math.abs(n) >= 10_000 ? Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(n) : Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(n));
+
+/** Copy to the clipboard; the fallback covers plain-HTTP pages, where navigator.clipboard doesn't exist. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      /* reported below */
+    }
+    area.remove();
+    return ok;
+  }
+}
+
+export function CodeBlock({ code, language }: { code: string; language?: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = async () => {
+    setState((await copyText(code)) ? "copied" : "failed");
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState("idle"), 1800);
+  };
+  return (
+    <div className="ui-code-wrap">
+      <pre className="ui-code" data-lang={language}>{code}</pre>
+      <button type="button" className={`ui-copy ${state}`} onClick={copy} aria-label="Copy to clipboard">
+        {state === "copied" ? "Copied" : state === "failed" ? "Failed" : "Copy"}
+      </button>
+    </div>
+  );
+}
 
 function TaskCard({ id }: { id: string }) {
   const t = useStore((s) => s.state?.tasks.find((x) => x.id === id));

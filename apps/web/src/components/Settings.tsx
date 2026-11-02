@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { BRAIN_NAME, type Settings as SettingsT } from "@hq/protocol";
+import { BRAIN_NAME, DEFAULT_PUSH_LEVELS, PushLevel, type Settings as SettingsT } from "@hq/protocol";
+import { disablePush, enablePush, pushState, testPush, type PushState } from "../push";
 import { post, useStore } from "../store";
 
 interface Voice {
@@ -123,8 +124,102 @@ export function SettingsPanel() {
         <button className="btn" onClick={() => preview(settings.voice)}>Test voice</button>
       </section>
 
+      <PhoneNotifications settings={settings} save={save} />
+
       {error && <p className="err">{error}</p>}
     </div>
+  );
+}
+
+const PUSH_HINT: Record<PushState, string> = {
+  enabled: "This device gets phone notifications.",
+  off: "Not enabled on this device yet. On the phone, open HQ over its HTTPS address (installed to the home screen works best) and press Enable.",
+  blocked: "Notifications are blocked for this site. Allow them in the browser's site settings (lock icon → Permissions → Notifications), then press Enable.",
+  unsupported: "This browser can't receive push notifications.",
+  insecure: "Needs HTTPS: open HQ through its tailscale serve address (https://…ts.net), not http://.",
+};
+const PUSH_LABEL: Record<PushState, string> = { enabled: "On on this device", off: "Off on this device", blocked: "Blocked", unsupported: "Unsupported", insecure: "Needs HTTPS" };
+const LEVEL_NAME: Record<PushLevel, string> = { error: "Errors", warn: "Warnings", decision: "Decisions", reminder: "Reminders", success: "Successes", info: "Info" };
+
+/** Web Push to this device (the Pixel's installed HQ app): enable, test, and what gets pushed when. */
+function PhoneNotifications({ settings, save }: { settings: SettingsT; save: (patch: Partial<Record<keyof SettingsT, unknown>>) => void }) {
+  const [state, setState] = useState<PushState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [quiet, setQuiet] = useState(settings.quietHours ?? { start: "22:00", end: "07:00" });
+  useEffect(() => setQuiet(settings.quietHours ?? { start: "22:00", end: "07:00" }), [settings.quietHours?.start, settings.quietHours?.end]);
+
+  useEffect(() => {
+    // already enabled: make sure HQ still has this device (and its current key) without asking for anything
+    pushState()
+      .then((s) => (s === "enabled" ? enablePush(false) : s))
+      .then(setState, () => setState("off"));
+  }, []);
+
+  const run = (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setMsg("");
+    fn()
+      .catch((e) => setMsg(e?.message ?? String(e)))
+      .finally(() => setBusy(false));
+  };
+  const levels = settings.pushLevels ?? DEFAULT_PUSH_LEVELS;
+  const toggleLevel = (l: PushLevel, on: boolean) => save({ pushLevels: PushLevel.options.filter((x) => (x === l ? on : levels.includes(x))) });
+  const saveQuiet = (q: { start: string; end: string }) => q.start && q.end && save({ quietHours: q });
+
+  return (
+    <section className="push">
+      <div className="sec">Phone notifications</div>
+      <div className="push-state">
+        <span className={`led ${state === "enabled" ? "online" : state === "blocked" || state === "insecure" ? "offline" : ""}`} />
+        <span>{state ? PUSH_LABEL[state] : "Checking…"}</span>
+      </div>
+      {state && <p className="note">{PUSH_HINT[state]}</p>}
+      <div className="push-actions">
+        {state !== "enabled" ? (
+          <button className="btn" disabled={busy || !state || state === "unsupported" || state === "insecure"} onClick={() => run(async () => setState(await enablePush()))}>
+            Enable
+          </button>
+        ) : (
+          <button className="btn" disabled={busy} onClick={() => run(async () => setState(await disablePush()))}>Turn off here</button>
+        )}
+        <button
+          className="btn"
+          disabled={busy}
+          onClick={() => run(async () => {
+            const { sent } = await testPush();
+            setMsg(`Test sent to ${sent} device${sent === 1 ? "" : "s"}.`);
+          })}
+        >
+          Send test
+        </button>
+      </div>
+      {msg && <p className="note">{msg}</p>}
+      <label className="row">
+        <span>Push to phones</span>
+        <input type="checkbox" checked={settings.pushEnabled !== false} onChange={(e) => save({ pushEnabled: e.target.checked })} />
+      </label>
+      <div className="push-levels">
+        {PushLevel.options.map((l) => (
+          <label key={l} className="chk">
+            <input type="checkbox" checked={levels.includes(l)} disabled={settings.pushEnabled === false} onChange={(e) => toggleLevel(l, e.target.checked)} />
+            {LEVEL_NAME[l]}
+          </label>
+        ))}
+      </div>
+      <label className="row">
+        <span>Quiet hours</span>
+        <input type="checkbox" checked={!!settings.quietHours} onChange={(e) => save({ quietHours: e.target.checked ? quiet : null })} />
+      </label>
+      {settings.quietHours && (
+        <div className="push-quiet">
+          <input type="time" value={quiet.start} onChange={(e) => setQuiet({ ...quiet, start: e.target.value })} onBlur={() => saveQuiet(quiet)} />
+          <span>to</span>
+          <input type="time" value={quiet.end} onChange={(e) => setQuiet({ ...quiet, end: e.target.value })} onBlur={() => saveQuiet(quiet)} />
+        </div>
+      )}
+      <p className="note">Task failures count as errors. In quiet hours (HQ's local time) only errors and decisions come through. Tapping a notification opens HQ on its task, or on the inbox.</p>
+    </section>
   );
 }
 

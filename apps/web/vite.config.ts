@@ -10,7 +10,11 @@ export default defineConfig({
     host: "127.0.0.1",
     proxy: {
       "/api": HQ,
+      // sign-in: HQ sets its HttpOnly cookie on this origin (cookies ignore the port, so it covers :4800 too)
+      "/login": HQ,
       "/ws": { target: HQ.replace("http", "ws"), ws: true },
+      // the PWA's PNG icons are drawn by HQ (apps/hq/src/icons.ts); the manifest, service worker and SVG icon are in public/
+      "^/icons/.*\\.png$": HQ,
     },
   },
 });

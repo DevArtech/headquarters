@@ -1,4 +1,5 @@
 import type { GarthBrainKind, Snapshot } from "@hq/protocol";
+import { liveTaskEvents } from "./store";
 
 /**
  * What G.A.R.T.H.'s core visualises, derived from HQ's state. Every element of the 3D core reads one
@@ -53,7 +54,7 @@ export function deriveVitals(s: Snapshot, activeChannelId: string | undefined, n
   const fleetLoad = online.length ? online.reduce((a, o) => a + o.load, 0) / online.length : 0;
   const hqOutposts = new Set(s.outposts.filter(onHq).map((o) => o.id));
 
-  const working = s.tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "needs_input");
+  const working = s.tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "needs_input" || t.status === "reconnecting");
   const local = working.filter((t) => t.lane === "local" && hqOutposts.has(t.outpostId)).map((t) => ({ id: t.id, started: t.createdAt, waiting: t.status === "needs_input" }));
   const cloud = [
     ...working.filter((t) => t.lane === "cloud").map((t) => ({ id: t.id, started: t.createdAt, waiting: t.status === "needs_input" })),
@@ -69,7 +70,11 @@ export function deriveVitals(s: Snapshot, activeChannelId: string | undefined, n
 
   const since = now - HISTORY_MS;
   const events: number[] = [];
-  for (const t of s.tasks) for (const e of t.events) if (e.ts > since) events.push(e.ts);
+  // task events: the snapshot has only each task's latest few, so those from before the socket opened come from
+  // it, and later ones from the live feed
+  const live = liveTaskEvents();
+  for (const t of s.tasks) for (const e of t.events) if (e.ts > since && e.ts < live.since) events.push(e.ts);
+  for (const ts of live.ts) if (ts > since) events.push(ts);
   for (const c of channels) for (const m of c.transcript) if (m.ts > since) events.push(m.ts);
   for (const n of s.notifications) if (n.ts > since) events.push(n.ts);
   events.sort((a, b) => a - b);
@@ -109,7 +114,7 @@ export function deriveVitals(s: Snapshot, activeChannelId: string | undefined, n
 }
 
 /**
- * The tooltip on the core: what each part means.
+ * What each part of the core means.
  */
 export const ORB_KEY = [
   "G.A.R.T.H. core",
