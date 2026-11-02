@@ -1,0 +1,229 @@
+{
+  "generated": "2026-11-01T04:37:57.262Z",
+  "laya_url_env": "LAYA_URL",
+  "target_precision": 0.95,
+  "min_covered": 5,
+  "families": {
+    "intent": {
+      "variant": "C",
+      "description": "terse labels, typed-decisions model",
+      "model": "typed-decisions",
+      "questions": {
+        "intent": {
+          "type": "choice",
+          "instructions": "Classify the operator's spoken command to the voice assistant.",
+          "criteria": {
+            "fleet_status": "asks for the status of the fleet, devices or tasks",
+            "speed_change": "change how fast the assistant speaks",
+            "voice_change": "change the assistant's voice",
+            "brain_switch": "switch the assistant's AI model or brain",
+            "stop_speech": "stop talking",
+            "other": "anything else"
+          }
+        }
+      },
+      "thresholds": {
+        "intent": {
+          "overall": {
+            "threshold": 0.9098,
+            "tunePrecision": 1,
+            "tuneCovered": 6,
+            "tuneWilsonLow": 0.6096569663469354,
+            "heldOutPrecision": 1,
+            "heldOutCovered": 1,
+            "autoHandleShareHeldOut": 0.030303030303030304,
+            "autoHandleShareAll": 0.0707070707070707
+          },
+          "perClass": {
+            "fleet_status": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "speed_change": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "voice_change": {
+              "threshold": 0.786,
+              "tunePrecision": 1,
+              "tuneCovered": 6,
+              "tuneWilsonLow": 0.6096569663469354,
+              "heldOutPrecision": null,
+              "heldOutCovered": 0,
+              "autoHandleShareHeldOut": 0,
+              "autoHandleShareAll": 0.06060606060606061
+            },
+            "brain_switch": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "stop_speech": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "other": {
+              "threshold": 0.3337,
+              "tunePrecision": 1,
+              "tuneCovered": 20,
+              "tuneWilsonLow": 0.8388698745050667,
+              "heldOutPrecision": 1,
+              "heldOutCovered": 15,
+              "autoHandleShareHeldOut": 0.45454545454545453,
+              "autoHandleShareAll": 0.35353535353535354
+            }
+          },
+          "commands": {
+            "threshold": 0.9098,
+            "tunePrecision": 1,
+            "tuneCovered": 6,
+            "tuneWilsonLow": 0.6096569663469354,
+            "heldOutPrecision": 1,
+            "heldOutCovered": 1,
+            "autoHandleShareHeldOut": 0.030303030303030304,
+            "autoHandleShareAll": 0.0707070707070707
+          }
+        }
+      }
+    },
+    "triage": {
+      "variant": "C",
+      "description": "terse, trimmed, typed-decisions model",
+      "model": "typed-decisions",
+      "questions": {
+        "route": {
+          "type": "choice",
+          "instructions": "A background task finished. Decide how to tell the operator.",
+          "criteria": {
+            "speak_now": "tell the operator right away",
+            "inbox_only": "routine; leave it in the inbox",
+            "needs_decision": "the operator has to make a decision"
+          }
+        },
+        "action": {
+          "type": "noul",
+          "instructions": "Does the operator need to do something about this?"
+        }
+      },
+      "thresholds": {
+        "route": {
+          "overall": {
+            "threshold": null,
+            "note": "none reachable"
+          },
+          "perClass": {
+            "speak_now": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "inbox_only": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "needs_decision": {
+              "threshold": null,
+              "note": "none reachable"
+            }
+          }
+        },
+        "action": {
+          "overall": {
+            "threshold": 0.7925,
+            "tunePrecision": 1,
+            "tuneCovered": 6,
+            "tuneWilsonLow": 0.6096569663469354,
+            "heldOutPrecision": 1,
+            "heldOutCovered": 3,
+            "autoHandleShareHeldOut": 0.3,
+            "autoHandleShareAll": 0.225
+          },
+          "perClass": {
+            "yes": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "no": {
+              "threshold": 0.7925,
+              "tunePrecision": 1,
+              "tuneCovered": 6,
+              "tuneWilsonLow": 0.6096569663469354,
+              "heldOutPrecision": 1,
+              "heldOutCovered": 3,
+              "autoHandleShareHeldOut": 0.3,
+              "autoHandleShareAll": 0.225
+            }
+          }
+        }
+      }
+    },
+    "linking": {
+      "variant": "A",
+      "description": "terse, trimmed state",
+      "model": null,
+      "questions": {
+        "relation": {
+          "type": "choice",
+          "instructions": "How does the new task relate to the earlier candidate task?",
+          "criteria": {
+            "retry": "the new task re-attempts the candidate after it failed",
+            "follow_up": "the new task builds on the candidate's results",
+            "none": "they are unrelated"
+          }
+        },
+        "linked": {
+          "type": "noul",
+          "instructions": "Is the new task a retry or follow-up of the candidate task?"
+        }
+      },
+      "thresholds": {
+        "relation": {
+          "overall": {
+            "threshold": null,
+            "note": "none reachable"
+          },
+          "perClass": {
+            "retry": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "follow_up": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "none": {
+              "threshold": 0.4409,
+              "tunePrecision": 1,
+              "tuneCovered": 6,
+              "tuneWilsonLow": 0.6096569663469354,
+              "heldOutPrecision": 0.6666666666666666,
+              "heldOutCovered": 3,
+              "autoHandleShareHeldOut": 0.25,
+              "autoHandleShareAll": 0.23076923076923078
+            }
+          }
+        },
+        "linked": {
+          "overall": {
+            "threshold": null,
+            "note": "none reachable"
+          },
+          "perClass": {
+            "yes": {
+              "threshold": null,
+              "note": "none reachable"
+            },
+            "no": {
+              "threshold": 0.5738,
+              "tunePrecision": 1,
+              "tuneCovered": 6,
+              "tuneWilsonLow": 0.6096569663469354,
+              "heldOutPrecision": 1,
+              "heldOutCovered": 1,
+              "autoHandleShareHeldOut": 0.08333333333333333,
+              "autoHandleShareAll": 0.1794871794871795
+            }
+          }
+        }
+      }
+    }
+  }
+}
