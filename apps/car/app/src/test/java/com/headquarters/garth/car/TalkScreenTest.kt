@@ -2,8 +2,7 @@ package com.headquarters.garth.car
 
 import android.os.Looper
 import androidx.car.app.OnDoneCallback
-import androidx.car.app.model.Action
-import androidx.car.app.model.PaneTemplate
+import androidx.car.app.navigation.model.NavigationTemplate
 import androidx.car.app.testing.TestCarContext
 import androidx.test.core.app.ApplicationProvider
 import com.headquarters.garth.car.voice.AudioFocusGate
@@ -45,34 +44,29 @@ class TalkScreenTest {
     )
     private val screen = TalkScreen(TestCarContext.createCarContext(ApplicationProvider.getApplicationContext()), controller)
 
-    private fun pane() = (screen.onGetTemplate() as PaneTemplate).pane
+    private fun template() = screen.onGetTemplate() as NavigationTemplate
 
     /** Turn one goes through speaking; turn two fails, reaching the error state. */
     @Test
-    fun `in all six states only the image differs, so each change counts as a refresh`() {
-        val rowTitles = pane().rows.map { it.title.toString() }
-        val templateTitle = (screen.onGetTemplate() as PaneTemplate).header?.title
-        val images = mutableMapOf(controller.state to pane().image)
-
+    fun `every state has a template, a recorded loop and its own word`() {
+        val seen = mutableSetOf(controller.state)
         repeat(2) {
             controller.talk()
             while (true) {
-                assertEquals(rowTitles, pane().rows.map { it.title.toString() })
-                assertEquals(templateTitle, (screen.onGetTemplate() as PaneTemplate).header?.title)
-                images[controller.state] = pane().image
+                template()
+                seen += controller.state
                 (pending.removeFirstOrNull() ?: break).invoke()
             }
         }
-
-        assertEquals(VoiceState.entries.toSet(), images.keys)
-        assertEquals(VoiceState.entries.size, images.values.toSet().size)
+        assertEquals(VoiceState.entries.toSet(), seen)
+        assertEquals(setOf("idle", "thinking", "speaking", "alert"), VoiceState.entries.map(::loopFor).toSet())
+        assertEquals(VoiceState.entries.size, VoiceState.entries.map(::wordFor).toSet().size)
     }
 
     @Test
-    fun `there is one primary Talk action and it drives the controller`() {
-        val action = pane().actions.single()
+    fun `there is one Talk action and it drives the controller`() {
+        val action = template().actionStrip!!.actions.single()
         assertEquals("Talk", action.title.toString())
-        assertEquals(Action.FLAG_PRIMARY, action.flags and Action.FLAG_PRIMARY)
 
         action.onClickDelegate!!.sendClick(object : OnDoneCallback {})
         shadowOf(Looper.getMainLooper()).idle()

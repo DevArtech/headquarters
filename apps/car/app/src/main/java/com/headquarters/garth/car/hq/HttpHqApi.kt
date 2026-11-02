@@ -1,0 +1,159 @@
+package com.headquarters.garth.car.hq
+
+import com.headquarters.garth.car.voice.HqApi
+import com.headquarters.garth.car.voice.HqException
+import com.headquarters.garth.car.voice.ReplyFrame
+import com.headquarters.garth.car.voice.TurnError
+import java.io.BufferedReader
+import java.io.IOException
+import java.net.HttpRetryException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Collections
+import org.json.JSONObject
+
+/**
+ * Headquarters over HTTPS, with the car credential. Redirects are never followed, since that would carry the credential
+ * somewhere else, and nothing here logs a header, a body or a transcript.
+ */
+class HttpHqApi(private val base: String, private val credential: String) : HqApi {
+    private val open = Collections.synchronizedSet(mutableSetOf<HttpURLConnection>())
+
+    @Volatile private var aborted = false
+
+    override fun transcribe(float32: ByteArray): String {
+        val reply = call("/api/stt", "application/octet-stream", float32, readMillis = 60_000)
+        return JSONObject(String(reply)).optString("text", "")
+    }
+
+    override fun say(text: String, messageId: String, cutOff: Boolean) {
+        val body = JSONObject().put("text", text).put("messageId", messageId).put("cutOff", cutOff).toString()
+        call("/api/garth", "application/json", body.toByteArray(), readMillis = 20_000)
+    }
+
+    override fun speech(text: String): ByteArray {
+        val body = JSONObject().put("text", text).toString()
+        return call("/api/tts", "application/json", body.toByteArray(), readMillis = 60_000)
+    }
+
+    override fun replies(messageId: String, since: Int, onEvent: (ReplyFrame?) -> Boolean) {
+        val c = connect("/api/car/replies?turn=${java.net.URLEncoder.encode(messageId, "UTF-8")}&since=$since", readMillis = STREAM_SILENCE_MILLIS)
+        try {
+            check(c)
+            BufferedReader(c.inputStream.reader(Charsets.UTF_8)).use { lines ->
+                while (true) {
+                    val line = lines.readLine() ?: return // the stream ended; the caller decides whether that was the end
+                    val event = when {
+                        line.startsWith("data: ") -> parse(line.substring(6)) ?: continue
+                        line.startsWith(":") -> null
+                        else -> continue
+                    }
+                    if (!onEvent(event)) return
+                }
+            }
+        } catch (e: IOException) {
+            throw HqException(TurnError.HQ_UNREACHABLE)
+        } finally {
+            close(c)
+        }
+    }
+
+    override fun abort() {
+        aborted = true
+        synchronized(open) { open.toList() }.forEach { it.disconnect() }
+    }
+
+    private fun parse(data: String): ReplyFrame? = try {
+        val o = JSONObject(data)
+        ReplyFrame(
+            seq = o.getInt("seq"),
+            state = o.getString("state"),
+            say = if (o.has("say")) o.getString("say") else null,
+            done = o.optBoolean("done", false),
+            spoke = o.optBoolean("spoke", false),
+        )
+    } catch (_: org.json.JSONException) {
+        null
+    }
+
+    private fun call(path: String, contentType: String, body: ByteArray, readMillis: Int): ByteArray {
+        val c = connect(path, readMillis)
+        try {
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", contentType)
+            c.setFixedLengthStreamingMode(body.size)
+            c.outputStream.use { it.write(body) }
+            check(c)
+            return c.inputStream.use { it.readBytes() }
+        } catch (e: HttpRetryException) {
+            // how HttpURLConnection reports a refusal of a body it streamed and so can't send again
+            throw HqException(if (e.responseCode() == 401) TurnError.NOT_PAIRED else TurnError.HQ_FAILED)
+        } catch (e: IOException) {
+            throw HqException(TurnError.HQ_UNREACHABLE)
+        } finally {
+            close(c)
+        }
+    }
+
+    private fun connect(path: String, readMillis: Int): HttpURLConnection {
+        if (aborted) throw HqException(TurnError.GENERIC, "aborted")
+        return try {
+            (URL(base + path).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_MILLIS
+                readTimeout = readMillis
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("Authorization", "Bearer $credential")
+                open += this
+            }
+        } catch (e: IOException) {
+            throw HqException(TurnError.HQ_UNREACHABLE)
+        }
+    }
+
+    private fun close(c: HttpURLConnection) {
+        open -= c
+        c.disconnect()
+    }
+
+    private fun check(c: HttpURLConnection) {
+        when (val status = c.responseCode) {
+            in 200..299 -> Unit
+            401, 403 -> throw HqException(TurnError.NOT_PAIRED)
+            // the stream's way of saying the turn is gone, as after a restart
+            404 -> throw HqException(if (c.url.path == "/api/car/replies") TurnError.ANSWER_LOST else TurnError.HQ_FAILED)
+            // a tunnel or proxy in front of HQ that's up without it
+            502, 504 -> throw HqException(TurnError.HQ_UNREACHABLE)
+            else -> throw HqException(TurnError.HQ_FAILED, "HTTP $status")
+        }
+    }
+
+    /** Pairing: spend the code. No credential exists yet, so this stands alone. */
+    companion object {
+        private const val CONNECT_MILLIS = 8_000
+        private const val STREAM_SILENCE_MILLIS = 40_000 // HQ sends a keep-alive every 15 s
+
+        class Paired(val credential: String, val url: String)
+
+        /** Blocks. Null if the code wasn't accepted; [IOException] if Headquarters couldn't be reached. */
+        fun redeem(url: String, code: String): Paired? {
+            val c = URL("$url/car/pair").openConnection() as HttpURLConnection
+            try {
+                c.connectTimeout = CONNECT_MILLIS
+                c.readTimeout = 20_000
+                c.instanceFollowRedirects = false
+                c.useCaches = false
+                c.requestMethod = "POST"
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray()) }
+                if (c.responseCode !in 200..299) return null
+                val o = JSONObject(c.inputStream.use { String(it.readBytes()) })
+                return Paired(o.getString("credential"), o.getString("url"))
+            } finally {
+                c.disconnect()
+            }
+        }
+    }
+}

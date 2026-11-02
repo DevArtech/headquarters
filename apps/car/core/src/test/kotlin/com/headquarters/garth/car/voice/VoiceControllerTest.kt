@@ -216,7 +216,7 @@ class VoiceControllerTest {
     fun `a stale callback from an abandoned turn is ignored`() {
         var stale: TurnListener? = null
         val backend = object : TurnBackend {
-            override fun begin(listener: TurnListener) {
+            override fun begin(listener: TurnListener, cutOff: Boolean) {
                 stale = stale ?: listener
             }
             override fun audio(pcm: ByteArray, length: Int) = Unit
@@ -237,6 +237,256 @@ class VoiceControllerTest {
         stale!!.onFailed()
 
         assertEquals(LISTENING, c.state)
+    }
+
+    /** Remembers what it was asked to say and holds its callback, as a real voice does until the words are out. */
+    private class RecordingVoice : ErrorVoice {
+        val said = mutableListOf<TurnError>()
+        var onDone: (() -> Unit)? = null
+        var stops = 0
+
+        override fun say(error: TurnError, onDone: () -> Unit) {
+            said += error
+            this.onDone = onDone
+        }
+
+        override fun stop() {
+            stops++
+            onDone = null
+        }
+    }
+
+    /** A backend the test drives by hand. */
+    private class ManualBackend : TurnBackend {
+        var listener: TurnListener? = null
+        val cutOffs = mutableListOf<Boolean>()
+        var cancels = 0
+        var audio = 0
+
+        override fun begin(listener: TurnListener, cutOff: Boolean) {
+            this.listener = listener
+            cutOffs += cutOff
+        }
+
+        override fun audio(pcm: ByteArray, length: Int) {
+            audio += length
+        }
+
+        override fun audioEnded() = Unit
+
+        override fun cancel() {
+            cancels++
+        }
+    }
+
+    private class ManualCapture : VoiceCapture {
+        var sink: CaptureSink? = null
+        var starts = 0
+
+        override fun start(sink: CaptureSink) {
+            this.sink = sink
+            starts++
+        }
+
+        override fun stop() = Unit
+    }
+
+    private class ManualPlayer : ReplyPlayer {
+        var onFinished: (() -> Unit)? = null
+        var stops = 0
+
+        override fun play(reply: ReplyAudio, onFinished: () -> Unit, onFailed: (TurnError) -> Unit) {
+            this.onFinished = onFinished
+        }
+
+        override fun stop() {
+            stops++
+        }
+    }
+
+    private fun manual(
+        voice: ErrorVoice = SilentErrorVoice,
+        backend: TurnBackend = ManualBackend(),
+        capture: VoiceCapture = FakeVoiceCapture(scheduler),
+        player: ReplyPlayer = ManualPlayer(),
+        cueMillis: Long = 0,
+        preflight: () -> TurnError? = { null },
+    ) = VoiceController(
+        capture, backend, player,
+        object : ToneCues by cues {
+            override val startCueMillis = cueMillis
+        },
+        focus, scheduler, 4_000, voice, preflight,
+    )
+
+    @Test
+    fun `a problem found before listening is said aloud with focus held, then focus goes`() {
+        for (problem in listOf(TurnError.NOT_PAIRED, TurnError.NO_MIC_PERMISSION)) {
+            val voice = RecordingVoice()
+            val c = manual(voice = voice, preflight = { problem })
+            c.talk()
+            assertEquals(ERROR, c.state)
+            assertEquals(listOf(problem), voice.said)
+            assertEquals("it never began listening", emptyList<String>(), cues.played)
+            assertTrue("the music stays paused while it's said", focus.held)
+            voice.onDone!!()
+            assertFalse(focus.held)
+            scheduler.advance(4_000)
+            assertEquals(IDLE, c.state)
+        }
+    }
+
+    @Test
+    fun `every error the operator needs to hear has words, and those that would talk over a call have none`() {
+        for (e in listOf(TurnError.NOT_PAIRED, TurnError.NO_MIC_PERMISSION, TurnError.HQ_UNREACHABLE, TurnError.NO_SPEECH)) assertTrue(e.name, !e.spoken.isNullOrBlank())
+        assertEquals(null, TurnError.FOCUS_LOST.spoken)
+    }
+
+    @Test
+    fun `the amber orb stays until the words are finished, however long they take`() {
+        val voice = RecordingVoice()
+        val c = manual(voice = voice, preflight = { TurnError.HQ_UNREACHABLE })
+        c.talk()
+        scheduler.advance(10_000)
+        assertEquals(ERROR, c.state)
+        voice.onDone!!()
+        assertEquals(IDLE, c.state)
+    }
+
+    @Test
+    fun `talk during an error stops the words and listens`() {
+        val voice = RecordingVoice()
+        var problem: TurnError? = TurnError.HQ_UNREACHABLE
+        val c = manual(voice = voice, preflight = { problem })
+        c.talk()
+        val late = voice.onDone!!
+        problem = null
+        c.talk()
+        assertEquals(LISTENING, c.state)
+        assertTrue(voice.stops > 0)
+        assertTrue(focus.held)
+        late() // a late report from the words it stopped
+        assertTrue("and that doesn't let go of the turn's focus", focus.held)
+    }
+
+    @Test
+    fun `no speech heard is said aloud through the capture's failure`() {
+        val voice = RecordingVoice()
+        val capture = ManualCapture()
+        val c = manual(voice = voice, capture = capture)
+        c.talk()
+        capture.sink!!.onFailed(TurnError.NO_SPEECH)
+        assertEquals(ERROR, c.state)
+        assertEquals(listOf(TurnError.NO_SPEECH), voice.said)
+    }
+
+    @Test
+    fun `the microphone opens only once the start cue is over, and a tap before that still works`() {
+        val capture = ManualCapture()
+        val c = manual(capture = capture, cueMillis = 750)
+        c.talk()
+        assertEquals(LISTENING, c.state)
+        assertEquals(0, capture.starts)
+        scheduler.advance(749)
+        assertEquals(0, capture.starts)
+        scheduler.advance(1)
+        assertEquals(1, capture.starts)
+
+        val capture2 = ManualCapture()
+        val c2 = manual(capture = capture2, cueMillis = 750)
+        c2.talk()
+        c2.talk()
+        assertEquals(TRANSCRIBING, c2.state)
+        scheduler.advance(1_000)
+        assertEquals("the timer died with the tap", 0, capture2.starts)
+    }
+
+    @Test
+    fun `tapping during a reply stops it, cancels what's still coming, and listens`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        assertEquals(SPEAKING, c.state)
+        c.talk()
+        assertEquals(LISTENING, c.state)
+        assertEquals(1, player.stops)
+        assertEquals(1, backend.cancels)
+    }
+
+    @Test
+    fun `the backend hears whether the last reply was cut short, so a yes can't cover what wasn't heard`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+
+        fun untilSpeaking() {
+            c.talk()
+            c.talk()
+            backend.listener!!.onTranscript()
+            backend.listener!!.onReply(FakeReply)
+        }
+        untilSpeaking()
+        player.onFinished!!() // heard to the end
+        untilSpeaking()
+        untilSpeaking() // tapped during that reply
+        assertEquals(listOf(false, false, true), backend.cutOffs)
+    }
+
+    @Test
+    fun `a turn that heard nothing doesn't count as a reply cut short`() {
+        val backend = ManualBackend()
+        val c = manual(backend = backend)
+        c.talk()
+        c.talk()
+        backend.listener!!.onFailed(TurnError.NO_SPEECH)
+        c.talk()
+        assertEquals(listOf(false, false), backend.cutOffs)
+    }
+
+    @Test
+    fun `music the operator asked for taking over during a reply is no error`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val voice = RecordingVoice()
+        val c = manual(backend = backend, player = player, voice = voice)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        focus.onLost()
+        assertEquals(IDLE, c.state)
+        assertEquals(1, player.stops)
+        assertEquals(emptyList<TurnError>(), voice.said)
+    }
+
+    @Test
+    fun `losing focus to a call while listening shows amber and says nothing over it`() {
+        val voice = RecordingVoice()
+        val c = manual(voice = voice)
+        c.talk()
+        focus.onLost()
+        assertEquals(ERROR, c.state)
+        assertEquals(emptyList<TurnError>(), voice.said)
+    }
+
+    @Test
+    fun `an abandoned turn's microphone can't feed the next turn`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        val old = capture.sink!!
+        c.talk()
+        backend.listener!!.onFailed(TurnError.GENERIC)
+        c.talk()
+        old.onAudio(ByteArray(10), 10)
+        assertEquals(0, backend.audio)
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        assertEquals(10, backend.audio)
     }
 
     @Test

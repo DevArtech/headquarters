@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Phase 1 never touches the microphone, so RECORD_AUDIO is deliberately absent.
-         The phase that wires in CarMicVoiceCapture must add it and request it at runtime. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
+    <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
 
+    <!-- Cleartext stays off: the credential only ever goes over HTTPS on the tailnet (HqAddress). -->
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name">
+        android:label="@string/app_name"
+        android:usesCleartextTraffic="false">
 
-        <!-- CarAudioRecord, which the real microphone will use, needs Car API level 5. -->
+        <!-- CarAudioRecord, the car's microphone, needs Car API level 5. -->
         <meta-data
             android:name="androidx.car.app.minCarApiLevel"
             android:value="5" />
@@ -24,8 +28,29 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="androidx.car.app.CarAppService" />
-                <category android:name="androidx.car.app.category.IOT" />
+                <!-- For the full-screen surface (GarthCanvas). G.A.R.T.H. never starts navigation. -->
+                <category android:name="androidx.car.app.category.NAVIGATION" />
             </intent-filter>
         </service>
+
+        <!-- The phone's own screen: pairing and the microphone permission, used parked. -->
+        <activity
+            android:name=".PairActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.DeviceDefault">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="pair"
+                    android:scheme="garth-car" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

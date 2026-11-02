@@ -301,9 +301,6 @@ private fun render(look: Look, seed: Int, size: Int, out: File) {
 
 fun main(args: Array<String>) {
     val res = File(args.single())
-    for ((name, look) in LOOKS) {
-        // The pane image's bounding box is 480 x 480 dp; 720 px stays sharp at 1.5x on a car screen.
-        render(look, name.hashCode(), 720, File(res, "drawable-nodpi/orb_$name.png"))
-    }
+    // The car screen's own orb is recorded from the web UI: tools/orb-frames.mjs.
     render(LOOKS.getValue("idle"), "idle".hashCode(), 192, File(res, "mipmap-xxxhdpi/ic_launcher.png"))
 }

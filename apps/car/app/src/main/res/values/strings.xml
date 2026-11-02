@@ -2,6 +2,27 @@
 <resources>
     <string name="app_name">G.A.R.T.H.</string>
     <!-- Must stay the same in every state: see TalkScreen. -->
-    <string name="row_title">G.A.R.T.H.</string>
     <string name="talk">Talk</string>
+
+    <!-- The phone's pairing screen, used parked. -->
+    <string name="pair_hint">Pairing text from Headquarters</string>
+    <string name="pair_action">Pair</string>
+    <string name="pair_allow_mic">Allow the microphone</string>
+    <string name="pair_forget">Forget this Headquarters</string>
+    <string name="pair_not_paired">Not paired. Ask G.A.R.T.H. to pair the car app, then paste the text here, or scan the code on screen.</string>
+    <string name="pair_needs_mic">Paired. Now allow the microphone, so G.A.R.T.H. can hear you in the car.</string>
+    <string name="pair_ready">Ready. Paired with %1$s, over Tailscale. Open G.A.R.T.H. in Android Auto and tap Talk.</string>
+    <string name="pair_confirm">Pair with %1$s? Only tap Pair if you asked G.A.R.T.H. for this just now.</string>
+    <string name="pair_bad_link">That isn\'t pairing text from Headquarters. It should start garth-car://pair and name an address on your tailnet.</string>
+    <string name="pair_working">Pairing with %1$s…</string>
+    <string name="pair_refused">Headquarters refused that code. It may be used up or expired, so ask G.A.R.T.H. for a new one.</string>
+    <string name="pair_not_saved">This phone couldn\'t store the pairing securely. Ask G.A.R.T.H. for a new code and try again.</string>
+    <string name="pair_unreachable">Can\'t reach Headquarters. Check that Tailscale is on, on this phone.</string>
+    <string name="talk_done">Done</string>
+    <string name="state_idle">STANDING BY</string>
+    <string name="state_listening">LISTENING</string>
+    <string name="state_transcribing">TRANSCRIBING</string>
+    <string name="state_thinking">THINKING</string>
+    <string name="state_speaking">SPEAKING</string>
+    <string name="state_error">TRY AGAIN</string>
 </resources>

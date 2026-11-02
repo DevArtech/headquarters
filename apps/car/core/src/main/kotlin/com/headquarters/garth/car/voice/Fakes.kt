@@ -31,7 +31,7 @@ class FakeTurnBackend(
     private var timer: Cancellable? = null
     private var turns = 0
 
-    override fun begin(listener: TurnListener) {
+    override fun begin(listener: TurnListener, cutOff: Boolean) {
         this.listener = listener
         turns++
     }
@@ -65,7 +65,7 @@ class FakeReplyPlayer(
 ) : ReplyPlayer {
     private var timer: Cancellable? = null
 
-    override fun play(reply: ReplyAudio, onFinished: () -> Unit, onFailed: () -> Unit) {
+    override fun play(reply: ReplyAudio, onFinished: () -> Unit, onFailed: (TurnError) -> Unit) {
         timer = scheduler.schedule(speakMillis) { onFinished() }
     }
 

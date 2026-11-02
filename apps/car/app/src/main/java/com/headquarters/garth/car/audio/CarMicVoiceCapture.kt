@@ -7,29 +7,35 @@ import android.util.Log
 import androidx.car.app.CarContext
 import androidx.car.app.media.CarAudioRecord
 import com.headquarters.garth.car.voice.CaptureSink
+import com.headquarters.garth.car.voice.EndOfSpeechDetector
+import com.headquarters.garth.car.voice.TurnError
 import com.headquarters.garth.car.voice.VoiceCapture
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * The real microphone, through the car's own mic. NOT used in phase 1: GarthSession wires in
- * FakeVoiceCapture. Audio is 16 kHz 16-bit PCM (CarAudioRecord.AUDIO_CONTENT_MIME).
- *
- * To turn it on: add RECORD_AUDIO to the manifest, request it with carContext.requestPermissions
- * (the host refuses to ask while driving, so that's a parked step), then swap it in.
- * VoiceController already holds audio focus before calling start, as the guide requires.
+ * The real microphone, through the car's own mic: 16 kHz 16-bit PCM (CarAudioRecord.AUDIO_CONTENT_MIME). The recording ends
+ * by the same rules as in the browser (EndOfSpeechDetector), or when Talk is tapped. The session checks RECORD_AUDIO before
+ * a turn starts, and VoiceController already holds audio focus before calling start, as the guide requires.
  */
 class CarMicVoiceCapture(private val carContext: CarContext) : VoiceCapture {
     private val main = Handler(Looper.getMainLooper())
     private var stopRequested: AtomicBoolean? = null
 
-    @SuppressLint("MissingPermission") // the permission arrives with the phase that wires this in
+    @SuppressLint("MissingPermission") // checked in GarthSession's preflight; if it goes, startRecording throws and that's handled below
     override fun start(sink: CaptureSink) {
         // A flag per recording, so a slow old reader can't be revived by a new start.
         val stop = AtomicBoolean(false)
         stopRequested = stop
-        val record = CarAudioRecord.create(carContext)
+        val record = try {
+            CarAudioRecord.create(carContext)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "No car microphone", e)
+            sink.onFailed(TurnError.MIC_FAILED)
+            return
+        }
         thread(name = "car-mic") {
+            val detector = EndOfSpeechDetector()
             try {
                 record.startRecording()
                 val buffer = ByteArray(CarAudioRecord.AUDIO_CONTENT_BUFFER_SIZE)
@@ -41,16 +47,30 @@ class CarMicVoiceCapture(private val carContext: CarContext) : VoiceCapture {
                         break
                     }
                     sink.onAudio(buffer, read)
+                    val verdict = detector.feed(buffer, read)
+                    if (verdict == EndOfSpeechDetector.Verdict.SPEECH_ENDED) {
+                        main.post { sink.onSpeechEnded() }
+                        break
+                    }
+                    if (verdict == EndOfSpeechDetector.Verdict.NO_SPEECH) {
+                        main.post { sink.onFailed(TurnError.NO_SPEECH) }
+                        break
+                    }
                 }
+            } catch (e: SecurityException) {
+                Log.w(TAG, "The microphone permission is gone")
+                main.post { sink.onFailed(TurnError.NO_MIC_PERMISSION) }
             } catch (e: RuntimeException) {
-                Log.w("GarthCar", "Car microphone failed", e)
-                main.post { sink.onFailed() }
+                Log.w(TAG, "Car microphone failed", e)
+                main.post { sink.onFailed(TurnError.MIC_FAILED) }
             } finally {
+                // Levels only, for tuning against road noise: never audio or words.
+                Log.i(TAG, "mic closed: loudest window rms ${"%.4f".format(detector.peakRms)}, speech heard ${detector.heardSpeech}, threshold ${EndOfSpeechDetector.SPEECH_RMS}")
                 // Stopped here, not in stop(): read() throws if another thread stops the record first.
                 try {
                     record.stopRecording()
                 } catch (e: RuntimeException) {
-                    Log.w("GarthCar", "Car microphone didn't stop cleanly", e)
+                    Log.w(TAG, "Car microphone didn't stop cleanly", e)
                 }
             }
         }
@@ -58,5 +78,9 @@ class CarMicVoiceCapture(private val carContext: CarContext) : VoiceCapture {
 
     override fun stop() {
         stopRequested?.set(true)
+    }
+
+    private companion object {
+        const val TAG = "GarthCar"
     }
 }
