@@ -62,7 +62,9 @@ const readline = require("node:readline");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ started: process.pid }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (/^(HOLD|\\[event\\]|\\[scheduled\\])/.test(text)) return;
   const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
@@ -273,9 +275,16 @@ test("the destination can't be overridden: not by input, not by the message, not
     assert.ok(!req.form.get("Twiml")!.includes("<Dial"));
   }
   const schema = ((await (await rig.sb.api("/api/garth/tools", { headers: { "x-hq-garth-key": rig.key } })).json()) as Array<{ name: string; input_schema: { properties: object } }>).find((t) => t.name === "call_operator")!;
-  assert.deepEqual(Object.keys(schema.input_schema.properties).sort(), ["conversation", "message", "urgency"]);
+  // caller is a caller's id on the stored list, never an address: a number there is refused, and nothing is sent
+  assert.deepEqual(Object.keys(schema.input_schema.properties).sort(), ["caller", "conversation", "message", "urgency"]);
+  rig.clearLedger();
+  rig.fake.seen = [];
+  assert.match((await rig.tool("call_operator", { message: "hello", caller: STRANGER }, op)).error!, /no caller/);
+  assert.equal(rig.fake.posts().length, 0);
   const source = fs.readFileSync(path.join(repoRoot, "apps/hq/src/twilio.ts"), "utf8");
-  assert.deepEqual([...source.matchAll(/\bTo: ([^,\n]+)/g)].map((m) => m[1]), ["cfg.stored.to"], "To has one source, the stored config");
+  assert.deepEqual([...source.matchAll(/\bTo: ([^,\n]+)/g)].map((m) => m[1]), ["callee.number"], "To has one source");
+  // a contact call's callee comes from the stored contact list instead (contacts.ts), by id and the number its draft was made for
+  assert.match(source, /const callee = contact \? contactCallee\(cfg\.stored, contact\) : resolveCallee\(cfg\.stored, input\.caller, cause\)/, "a callee from the stored caller or contact list, and nowhere else");
 });
 
 test("message limits: empty, too long, or too long once escaped are refused before anything is sent", async () => {

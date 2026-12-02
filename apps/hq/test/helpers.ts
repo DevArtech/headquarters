@@ -105,7 +105,7 @@ for (const sig of ["SIGTERM", "SIGINT"] as const) {
   });
 }
 
-const CLAUDE_STUB = (turnsFile: string) => `#!${process.execPath}
+const CLAUDE_STUB = (turnsFile: string, runsFile: string) => `#!${process.execPath}
 // Stands in for Claude Code. Speaks just enough stream-json; records each turn it is given.
 const fs = require("node:fs");
 const readline = require("node:readline");
@@ -113,14 +113,21 @@ const argv = process.argv.slice(2);
 if (argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
 if (!argv.includes("--input-format")) {
-  // a task on an outpost's claude harness; no test dispatches one, but a mistake must land here
+  // a task on an outpost's claude harness: recorded in runs.jsonl; "STUB-EDIT <file> <line>" in its prompt appends that
+  // line to that file (relative to its cwd), so a test can see where a task's edits land
+  const prompt = argv[argv.indexOf("-p") + 1] || "";
+  fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
+  const edit = prompt.match(/STUB-EDIT (\\S+) (.+)/);
+  if (edit) fs.appendFileSync(edit[1], edit[2] + "\\n");
   say({ type: "system", subtype: "init" });
   say({ type: "result", subtype: "success", is_error: false, result: "stub task result" });
   process.exit(0);
 }
 fs.appendFileSync(${JSON.stringify(turnsFile)}, JSON.stringify({ started: process.pid }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   say({ type: "system", subtype: "init" });
   say({ type: "assistant", message: { content: [{ type: "text", text: "stub reply" }] } });
@@ -172,6 +179,8 @@ export class Sandbox {
   readonly bin = path.join(this.root, "bin");
   readonly idFile = path.join(this.root, "outpost-id");
   readonly turnsFile = path.join(this.root, "turns.jsonl");
+  /** Every claude task run of the stub (not the brain's turns): its argv and cwd. */
+  readonly runsFile = path.join(this.root, "runs.jsonl");
   readonly signalStartsFile = path.join(this.root, "signal-starts.jsonl");
   readonly signalBin = path.join(this.bin, "signal-cli");
   private preload = path.join(this.root, "env-dump.mjs");
@@ -184,7 +193,7 @@ export class Sandbox {
     for (const d of [this.dataDir, this.home, this.work, this.bin]) fs.mkdirSync(d);
     fs.mkdirSync(this.secretsDir, { mode: 0o700 });
     const script = (name: string, body: string) => fs.writeFileSync(path.join(this.bin, name), body, { mode: 0o755 });
-    script("claude", CLAUDE_STUB(this.turnsFile));
+    script("claude", CLAUDE_STUB(this.turnsFile, this.runsFile));
     script("codex", CODEX_STUB);
     script("signal-cli", SIGNAL_STUB(this.signalStartsFile));
     fs.writeFileSync(this.preload, ENV_DUMP(this.dumpPrefix));
@@ -203,6 +212,9 @@ export class Sandbox {
       TMPDIR: os.tmpdir(),
       LANG: "en_US.UTF-8",
       HQ_NO_DOTENV: "1",
+      // a task with no cwd runs in the outpost's own folder, inside this repo: no test may snapshot or merge into the real
+      // checkout (task-isolation.test.ts turns it back on, against a temp repo)
+      HQ_ISOLATE: "0",
     };
   }
 
@@ -226,6 +238,7 @@ export class Sandbox {
       HQ_SECRETS_DIR: this.secretsDir,
       HQ_EMBED_OUTPOST: "0",
       HQ_DEV_UI_PORT: String(this.devUiPort),
+      ...(process.env.GARTH_STEER ? { GARTH_STEER: process.env.GARTH_STEER } : {}),
       GARTH_BRAIN: "claude-code",
       GARTH_CLAUDE_BIN: path.join(this.bin, "claude"),
       GARTH_CODEX_BIN: path.join(this.bin, "codex"),
@@ -396,9 +409,31 @@ export class Sandbox {
     return proc;
   }
 
+  /** Start HQ under a stand-in for the supervisor, at a path inside this sandbox, and wait until it answers. */
+  async startHqUnder(script: string, extraEnv: NodeJS.ProcessEnv = {}): Promise<Proc> {
+    if (!script.startsWith(this.root + path.sep)) throw new Error(`refusing to run ${script}: not in this sandbox`);
+    if (!this.port) {
+      this.port = await freePort();
+      this.devUiPort = await freePort();
+    }
+    const proc = this.start("apps/hq", { ...this.hqEnv(), ...extraEnv }, [script]);
+    await waitFor("HQ to answer", async () => (await this.api("/api/auth")).ok, { timeout: 30_000, logs: proc.logs });
+    return proc;
+  }
+
   /** Start a standalone outpost and wait until HQ shows it online. Returns the process and its id. */
   async startOutpost(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ proc: Proc; id: string }> {
     const proc = this.start("apps/outpost", { ...this.outpostEnv(), ...extraEnv });
+    const id = await this.outpostOnline(proc);
+    return { proc, id };
+  }
+
+  /** Start an outpost under the real scripts/supervise.mjs, watching only an empty dir here. The process returned is the supervisor. */
+  async startSupervisedOutpost(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ proc: Proc; id: string }> {
+    const watched = path.join(this.root, "watched-outpost");
+    fs.mkdirSync(watched, { recursive: true });
+    const script = path.join(repoRoot, "scripts/supervise.mjs");
+    const proc = this.start("apps/outpost", { ...this.outpostEnv(), ...extraEnv }, [script, "--name", "outpost", "--entry", "src/index.ts", "--watch", watched, "--root", this.root]);
     const id = await this.outpostOnline(proc);
     return { proc, id };
   }
@@ -467,7 +502,8 @@ export class Sandbox {
   /** The turns the stub brain has been given, in order. */
   turns(): string[] {
     if (!fs.existsSync(this.turnsFile)) return [];
-    return fs.readFileSync(this.turnsFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).flatMap((e) => (e.turn === undefined ? [] : [e.turn as string]));
+    // every turn ends with HQ's "[Local time: …]" line (garth.ts nowStamp); the tests compare what was said
+    return fs.readFileSync(this.turnsFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).flatMap((e) => (e.turn === undefined ? [] : [(e.turn as string).replace(/\n\n\[Local time: [^\]]*\]$/, "")]));
   }
 
   /** Every start of the stub brain, whatever it was then asked. */

@@ -31,7 +31,9 @@ const readline = require("node:readline");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ started: process.pid }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (/^(HOLD|\\[event\\]|\\[scheduled\\])/.test(text)) return;
   const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));

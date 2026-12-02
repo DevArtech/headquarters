@@ -1,0 +1,18 @@
+{"model":"m","messages":[
+ {"role":"assistant","content":[
+  {"type":"tool_use","id":"t1","name":"Read"},
+  {"type":"tool_use","name":"NoId","input":{}},
+  {"type":"tool_use","id":7,"name":null,"input":null},
+  {"type":"text","text":"hi"}
+ ]},
+ {"role":"user","content":[
+  {"type":"tool_result","tool_use_id":"t1"},
+  {"type":"tool_result","tool_use_id":"t2","content":null},
+  {"type":"tool_result","tool_use_id":"t3","content":"ok"},
+  {"type":"tool_result","tool_use_id":"t4","content":[{"type":"text","text":"ok"}],"is_error":true},
+  {"type":"tool_result","content":"no id"}
+ ]},
+ {"content":"no role"},
+ {"role":"user"},
+ {"role":"user","content":null}
+],"system":null}

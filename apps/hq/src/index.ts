@@ -1,11 +1,16 @@
 import { watchGate } from "./gate.js";
 import os from "node:os";
 import path from "node:path";
-import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { startOutpost } from "@hq/outpost";
+import { onClaudeReading, startOutpost } from "@hq/outpost";
 import { startApi } from "./api.js";
+import { stopAllDesktopViews } from "./desktop-view.js";
+import { stopPrinter } from "./printer.js";
 import { Fleet } from "./fleet.js";
+import { stopAllBrains } from "./garth-cc.js";
+import { configureBcl, stopBcl, syncBclSummariser } from "./bcl.js";
+import { startSummaryService, type SummaryService } from "./bcl-summary.js";
+import { server as localServer, stopLocalModel } from "./garth-local.js";
 import { Garth } from "./garth.js";
 import { Tasks } from "./tasks.js";
 import { LOCAL_OUTPOST, World } from "./world.js";
@@ -14,20 +19,24 @@ import { loadVoice, voiceConfig } from "./voice.js";
 import { loadStt, sttConfig } from "./stt.js";
 import { applyVoiceSettings } from "./settings.js";
 import { startScheduler } from "./schedules.js";
+import { UsageWakes } from "./usage-wakes.js";
 import { startPush } from "./push.js";
 import { startSignal } from "./signal.js";
 import { startPhone } from "./phone.js";
 import { startCar } from "./car.js";
+import { startKaraoke } from "./karaoke.js";
 import { callActive, startCalls } from "./twilio-call.js";
+import { musicCallCheck } from "./music.js";
+import { startLabAlerts } from "./lab-alerts.js";
+import { MemoryWatch } from "./memory.js";
+import { ExpertRuntime } from "./experts/runtime.js";
+import { loadHqEnv } from "./env.js";
+import { paperless } from "./paperless.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
-// HQ_NO_DOTENV=1: the environment alone decides (the test suite must never pick up this machine's real settings)
-if (process.env.HQ_NO_DOTENV !== "1") {
-  for (const f of [path.join(repoRoot, ".env"), path.join(here, "../.env")]) {
-    if (fs.existsSync(f)) process.loadEnvFile(f);
-  }
-}
+// the repository's .env, then apps/hq's; HQ_NO_DOTENV=1 skips both (env.ts, shared with scripts that open HQ's state)
+loadHqEnv(repoRoot);
 
 const port = Number(process.env.HQ_PORT ?? 4800);
 const token = process.env.HQ_TOKEN || "dev-token";
@@ -70,8 +79,28 @@ applyVoiceSettings(world.settings);
 // phone notifications: notify() and task failures push to subscribed browsers (before anything can notify)
 startPush(world);
 const fleet = new Fleet(world);
+// G.A.R.T.H.'s Claude Code brain reports its limits too, on this machine's login, so they count as the local outpost's
+onClaudeReading((reading) => {
+  if (world.usage.ingest(LOCAL_OUTPOST, { readings: [reading] })) world.changed();
+});
 const tasks = new Tasks(world, fleet);
+// Experts (experts/): what a task with one gets, its scoped access, and the review of what it learned
+const experts = new ExpertRuntime(world, fleet, token, `http://${selfHost}:${port}`);
+tasks.experts = experts;
+// billion-context-lite (bcl.ts): off unless the setting is on; before any brain starts, so the first ones can use it
+// (phase 3: fold summaries always come from Claude Haiku, through HQ's own loopback summary service, bcl-summary.ts)
+let summaryService: SummaryService | undefined;
+configureBcl(repoRoot, process.env.HQ_DATA_DIR || path.join(repoRoot, "data"), !!world.settings.bcl, !!world.settings.bclElide, !!world.settings.bclFold, () => summaryService?.targets);
+startSummaryService({ infoFile: path.join(process.env.HQ_DATA_DIR || path.join(repoRoot, "data"), "bcl", "summary-service.json"), log: (l) => console.log(`[bcl] ${l}`) }).then(
+  (s) => {
+    summaryService = s;
+    process.once("exit", () => s.close());
+    syncBclSummariser();
+  },
+  (e) => console.warn("[bcl] summary service not started, nothing will be folded:", (e as Error).message),
+);
 const garth = new Garth(world, fleet, tasks, { repoRoot, hqApi: `http://${selfHost}:${port}`, hqToken: token, supervised: supervisor, safeMode });
+experts.tellGarth = (channelId, text, taskId) => garth.event(channelId, text, { operator: false, taskId });
 // G.A.R.T.H.'s Signal: signal-cli's daemon as HQ's child, when installed and linked (signal.ts)
 startSignal(world).catch((e) => console.warn("[signal] not started:", (e as Error).message));
 
@@ -81,16 +110,28 @@ startPhone(world, { port, hostname });
 // live calls with G.A.R.T.H. over its Twilio number (twilio-call.ts): nothing happens until Twilio calls a webhook
 startCalls(world, garth);
 
+// the homelab's alerts (lab-alerts.ts): a webhook for Alertmanager, Flux and Backrest; a critical one reaches G.A.R.T.H. too
+startLabAlerts(world, process.env.HQ_DATA_DIR || path.join(repoRoot, "data"), (text) => garth.event(undefined, text, { operator: false }));
+
 // the Android Auto panel: nothing happens until car_pair, and then only over Tailscale (car.ts)
 startCar(world, garth, { port });
+// karaoke mode: off until G.A.R.T.H.'s karaoke tool turns it on (karaoke.ts)
+startKaraoke(world, process.env.HQ_DATA_DIR || path.join(repoRoot, "data"));
+
+// Paperless uploads not yet confirmed visible to the operator's account: kept in hq.json, resumed here (paperless.ts)
+paperless.usePending({ load: () => world.paperlessPending, save: (list) => ((world.paperlessPending = list), world.saveNow()) });
+paperless.resume();
 
 // reminders and recurring work: due schedules (and ones missed while HQ was down) wake G.A.R.T.H. in their channel
 startScheduler(world, (channelId, text, taskId, noCall) => garth.scheduled(channelId, text, taskId, noCall));
+// work a usage limit dropped: one notification per reset, and a minute after it G.A.R.T.H. is woken to resume it (usage-wakes.ts).
+// An [event], not a [scheduled] turn: it quotes the tasks' own output, so it gets no more than a task's result would
+new UsageWakes(world, (channelId, text) => garth.event(channelId, text, { operator: false })).start();
 
 // a token rotation: outposts (only) may still connect with the old token for now; fleet_status flags them
 const previousToken = process.env.HQ_TOKEN_PREVIOUS?.trim() || undefined;
 if (previousToken) console.warn("[hq] HQ_TOKEN_PREVIOUS is set: outposts may still connect with the old token. Remove it once fleet_status shows none usingPreviousToken.");
-const server = startApi({ world, fleet, tasks, garth, port, hostname, token, previousToken, webDist: path.join(repoRoot, "apps/web/dist") });
+const server = startApi({ world, fleet, tasks, garth, port, hostname, token, previousToken, webDist: path.join(repoRoot, "apps/web/dist"), attachmentDir: path.join(process.env.HQ_DATA_DIR || path.join(repoRoot, "data"), "attachments"), experts });
 server.on("listening", () => {
   // drain: we answer the supervisor's prepare_restart; ping: and its pings; safeMode: and its leave_safe_mode (all below)
   toSupervisor({ type: "ready", drain: true, ping: true, safeMode: garth.safeMode });
@@ -101,7 +142,8 @@ server.on("listening", () => {
 
 function warmUp() {
   garth.warm().catch(() => {});
-  if (process.env.HQ_NO_DOTENV !== "1") watchGate(); // not the test suite or a boot check: both are throwaway copies
+  // not the test suite or a boot check: both are throwaway copies. An emulator that stays offline reaches the phone.
+  if (process.env.HQ_NO_DOTENV !== "1") watchGate({ notify: (title, body, level) => world.notify({ level, title, body }, { push: level === "warn" }) });
   // load the voice model in the background so the first spoken reply isn't delayed
   if (voiceConfig.enabled) loadVoice().catch(() => {});
   // and the speech model, so the first thing the operator says is transcribed at once
@@ -128,11 +170,49 @@ const BUSY_TASK = new Set<Task["status"]>(["running", "queued", "needs_input"]);
 // a time, and a tree that happens to typecheck halfway through a refactor can still crash HQ on boot (2026-11-01).
 const inRepo = (cwd?: string) => !!cwd && !path.relative(repoRoot, path.resolve(cwd)).startsWith("..");
 // A live call counts too: a restart would hang up on the operator mid-sentence. It's bounded by the call's maximum length.
+musicCallCheck(callActive); // the music tool never wakes the phone's Jellyfin app during a call
 const localWork = () => callActive() || [...world.tasks.values()].some((t) => t.outpostId === LOCAL_OUTPOST && BUSY_TASK.has(t.status) && (embedOutpost || inRepo(t.cwd)));
+
+// Memory (memory.ts). For a restart it asks for itself, what holds it back is narrower than localWork: queued turns survive,
+// and an agent working in this repo, which only holds code restarts, stops holding this one once the heap is critical.
+const dataDir = process.env.HQ_DATA_DIR || path.join(repoRoot, "data");
+function memoryBlockedBy(critical: boolean): string | null {
+  if (callActive()) return "a live call is on";
+  const agent = [...world.tasks.values()].find((t) => t.outpostId === LOCAL_OUTPOST && BUSY_TASK.has(t.status) && (embedOutpost || (!critical && inRepo(t.cwd))));
+  return agent ? (embedOutpost ? "an agent is running inside Headquarters" : "an agent is working in this repository") : null;
+}
+const memory = new MemoryWatch({
+  world,
+  dataDir,
+  supervised: supervisor,
+  send: (m) => toSupervisor(m),
+  blockedBy: memoryBlockedBy,
+  midTurn: () => garth.midTurn,
+  holdTurns: () => garth.holdTurns(),
+  releaseTurns: () => garth.resume(),
+  busyChanged: () => reportBusy(),
+  drainAndExit: async () => {
+    if ((await garth.drain(DRAIN_MS, () => !!memoryBlockedBy(memory.critical))) !== "drained") return;
+    world.flush();
+    process.exit(75);
+  },
+  probes: () => ({
+    ...world.uiStats(),
+    tasks: world.tasks.size,
+    agents: world.agents.size,
+    notifications: world.notifications.length,
+    channels: world.channels.size,
+    transcript: [...world.channels.values()].reduce((n, c) => n + c.transcript.length, 0),
+    queuedTurns: garth.heldTurns,
+    calls: callActive() ? 1 : 0,
+  }),
+});
+const memoryBlocked = () => !!memoryBlockedBy(memory.critical);
+
 let lastBusy: boolean | null = null;
 let lastGarth: boolean | null = null;
 function reportBusy() {
-  const busy = garth.busy || localWork();
+  const busy = memory.restartWanted ? garth.midTurn || memoryBlocked() : garth.busy || localWork();
   // garth: mid-turn, so the supervisor can tell G.A.R.T.H.'s edits from the operator's (boot-crash rollback)
   if (busy !== lastBusy || garth.midTurn !== lastGarth) toSupervisor({ type: "busy", busy, garth: garth.midTurn });
   lastBusy = busy;
@@ -149,8 +229,9 @@ let draining = false;
 async function prepareRestart() {
   if (draining) return;
   draining = true;
+  const blocked = memory.restartWanted ? memoryBlocked : localWork;
   try {
-    const r = localWork() ? "busy" : await garth.drain(DRAIN_MS, localWork);
+    const r = blocked() ? "busy" : await garth.drain(DRAIN_MS, blocked);
     if (r === "busy") {
       garth.resume();
       lastBusy = null; // re-send our busy state: the supervisor waits on it again
@@ -167,7 +248,14 @@ async function prepareRestart() {
 
 // Saves are coalesced (up to ~1.5 s behind), so write anything pending before going down: the supervisor stops
 // and restarts HQ with SIGTERM (SIGINT on Ctrl-C), and process.exit() paths end in "exit". The save is synchronous.
-process.on("exit", () => world.flush());
+process.on("exit", () => {
+  world.flush();
+  stopAllDesktopViews();
+  stopPrinter();
+  stopAllBrains();
+  stopBcl();
+  stopLocalModel(); // its process group and anything else from the store; a SIGKILL to HQ reaches it through setpriv's pdeathsig
+});
 // First in line on purpose: kokoro-js pulls in phonemizer, whose Emscripten build adds a handler that rethrows. That
 // prints 65 KB of minified source instead of the error and ends in a native abort, skipping the save above.
 process.prependListener("uncaughtException", (e, origin) => {
@@ -177,6 +265,11 @@ process.prependListener("uncaughtException", (e, origin) => {
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.once(sig, () => {
     world.flush();
+    stopAllDesktopViews();
+    stopPrinter();
+    stopAllBrains();
+    stopBcl();
+    stopLocalModel();
     process.kill(process.pid, sig); // the handler is gone now: die of the signal as before
   });
 }
@@ -212,15 +305,15 @@ function announceSafeMode() {
 
 process.on("message", (m: { type: string; output?: string; byGarth?: boolean; minutes?: number; reason?: string; notify?: boolean; crashLog?: string }) => {
   if (m.type === "ping") toSupervisor({ type: "pong" }); // from the event loop: answering is the point
+  else if (m.type === "restart_accepted" || m.type === "blocking_ok" || m.type === "restart_refused") memory.onMessage(m);
   else if (m.type === "leave_safe_mode") {
     // always answered, so a supervisor that missed the operator's release still learns of it
     if (!garth.leaveSafeMode("stable")) toSupervisor({ type: "safe_mode_left", reason: "already left" });
   } else if (m.type === "prepare_restart") void prepareRestart();
   else if (m.type === "restart_pending") {
-    // the supervisor never restarts a busy HQ; a code change has been waiting behind continuous work
-    const body = `A code change (${m.reason ?? "code changed"}) has waited ${m.minutes ?? "?"} minutes because Headquarters has been busy the whole time. It applies automatically as soon as nothing is running on this machine.`;
-    world.notify({ level: "warn", title: "Code update waiting for Headquarters to go idle", body });
-    garth.event(world.lastTurnChannel, `${body} Tell the operator briefly; they can let running work finish, or cancel or restart it if they want the update sooner.`);
+    // the supervisor never restarts a busy HQ; a code change has been waiting behind continuous work. The operator asked (2026-11-30)
+    // for no warning about it: the update applies by itself once nothing runs, so this only leaves a line in the log.
+    console.log(`[hq] a code change (${m.reason ?? "code changed"}) has waited ${m.minutes ?? "?"} minutes for Headquarters to go idle`);
   }
   else if (m.type === "typecheck_failed") {
     world.notify({ level: "error", title: "Code change not applied: typecheck failed", body: "Headquarters is still running the previous code." });
@@ -232,6 +325,9 @@ process.on("message", (m: { type: string; output?: string; byGarth?: boolean; mi
     if (m.byGarth) garth.event(world.lastTurnChannel, `Your edits typecheck, but a throwaway copy of Headquarters failed on them (it ${m.reason ?? "failed"}), so Headquarters did not restart and is still running the previous code. It tries again on your next edit. Fix this, or tell the operator if you can't. Its last output:\n${m.output}`);
   }
 });
+
+// a boot check's throwaway lasts seconds and must leave nothing behind
+if (process.env.HQ_BOOT_CHECK !== "1") memory.start();
 
 if (safeMode) announceSafeMode();
 if (process.env.HQ_ROLLBACK) {

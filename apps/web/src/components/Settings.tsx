@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { BRAIN_NAME, DEFAULT_PUSH_LEVELS, PushLevel, type Settings as SettingsT } from "@hq/protocol";
 import { disablePush, enablePush, pushState, testPush, type PushState } from "../push";
 import { post, useStore } from "../store";
+import { CredentialsScreen } from "./Credentials";
+import { AllowResets } from "../graph/ResetBurn";
+import { useGraphMode } from "../graph/mode";
+import { useXrMode } from "../xr/mode";
 
 interface Voice {
   id: string;
@@ -21,6 +25,7 @@ export function SettingsPanel() {
   const channels = useStore((s) => s.state?.garth.channels ?? []);
   const [voices, setVoices] = useState<Voice[]>([]);
   const [error, setError] = useState("");
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
   const [model, setModel] = useState(settings?.model ?? "");
   const [speed, setSpeed] = useState(settings?.voiceSpeed ?? 1.05);
   const speedTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -33,6 +38,7 @@ export function SettingsPanel() {
   useEffect(() => setSpeed(settings?.voiceSpeed ?? 1.05), [settings?.voiceSpeed]);
 
   if (!settings) return null;
+  if (credentialsOpen) return <CredentialsScreen onClose={() => setCredentialsOpen(false)} />;
   const save = (patch: Partial<Record<keyof SettingsT, unknown>>) => {
     setError("");
     post("/api/settings", patch).catch((e) => setError(e.message));
@@ -124,10 +130,83 @@ export function SettingsPanel() {
         <button className="btn" onClick={() => preview(settings.voice)}>Test voice</button>
       </section>
 
+      <section>
+        <div className="sec">Brains</div>
+        <label className="row">
+          <span>Through bcl (context proxy)</span>
+          <input type="checkbox" checked={!!settings.bcl} onChange={(e) => save({ bcl: e.target.checked })} />
+        </label>
+        <p className="note">
+          G.A.R.T.H.'s Claude Code, Codex and API brains reach their APIs through billion-context-lite on this machine. Without elision it changes nothing they
+          send and only measures. Applies as each brain process next starts; if bcl isn't answering, they connect directly.
+        </p>
+        <label className="row">
+          <span>Elide stale tool output (bcl phase 2)</span>
+          <input type="checkbox" checked={!!settings.bclElide} disabled={!settings.bcl} onChange={(e) => save({ bclElide: e.target.checked })} />
+        </label>
+        <p className="note">
+          Over about 200K tokens, large tool output older than the last 12 exchanges is cut to its first lines in what G.A.R.T.H.'s Claude Code
+          sends, the same way every time so the prompt cache keeps working. The originals stay on this machine, and G.A.R.T.H. reads them back
+          with bcl_recall. Needs bcl on; applies as each Claude Code process next starts.
+        </p>
+        <label className="row">
+          <span>Fold old exchanges into summaries (bcl phase 3)</span>
+          <input type="checkbox" checked={!!settings.bclFold} disabled={!settings.bcl || !settings.bclElide} onChange={(e) => save({ bclFold: e.target.checked })} />
+        </label>
+        <p className="note">
+          Over about 300K tokens, the oldest exchanges (never the last 12) are folded into short summaries, about 60K tokens at a time, and old
+          screenshots in tool output become one-line notes. Summaries come only from the local model, so nothing new is folded while it is down,
+          and if it fails a request goes unfolded; no paid model is used. Each fold stays the same once sent, and G.A.R.T.H. reopens the
+          original turns, exactly as sent, and images with bcl_recall. Needs elision on; applies at once to the processes elision already
+          covers.
+        </p>
+        <label className="row">
+          <span>Share a channel's context across brains</span>
+          <input type="checkbox" checked={settings.bclShare !== false} onChange={(e) => save({ bclShare: e.target.checked })} />
+        </label>
+        <p className="note">
+          When a channel moves to another brain, the new one gets the channel's shared record: bcl's summaries of older parts and the recent
+          messages word for word. Codex and the API brain get the same bcl key and bcl_recall as Claude Code, so their requests are elided and
+          folded too (Codex then speaks HTTPS to bcl instead of a WebSocket). Off: a switch gets only the last 20 messages, as before.
+        </p>
+      </section>
+
       <PhoneNotifications settings={settings} save={save} />
+
+      <Display />
+
+      <section>
+        <div className="sec">Credentials</div>
+        <p className="note">Logins and cards the pilot can use without holding them.</p>
+        <button className="btn" onClick={() => setCredentialsOpen(true)}>Open credentials</button>
+        <AllowResets />
+      </section>
 
       {error && <p className="err">{error}</p>}
     </div>
+  );
+}
+
+/** Display options kept by this browser only, not HQ settings. */
+function Display() {
+  const on3d = useGraphMode((s) => s.on3d);
+  const set3d = useGraphMode((s) => s.set3d);
+  const xrOn = useXrMode((s) => s.on);
+  const setXr = useXrMode((s) => s.setOn);
+  return (
+    <section>
+      <div className="sec">Display</div>
+      <label className="row">
+        <span>3D graph (preview)</span>
+        <input type="checkbox" checked={on3d} onChange={(e) => set3d(e.target.checked)} />
+      </label>
+      <p className="note">This browser only. Drag to orbit, pinch or scroll to zoom, click a point to focus its cloud. Off shows the usual graph.</p>
+      <label className="row">
+        <span>VR / mixed reality (experimental)</span>
+        <input type="checkbox" checked={xrOn} onChange={(e) => setXr(e.target.checked)} />
+      </label>
+      <p className="note">This browser only. Shows an "Enter VR" button by the gear where WebXR is available (the Quest's browser, over https://). See docs/vr.md.</p>
+    </section>
   );
 }
 

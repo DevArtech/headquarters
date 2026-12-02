@@ -1,0 +1,1 @@
+{"model":"claude-haiku-5-5","max_tokens":512,"messages":[{"role":"user","content":"say ok"}],"system":"Be brief.","temperature":0,"stop_sequences":["\n\nHuman:"],"stream":false,"service_tier":"auto","1e3":1e3,"big":123456789012345678901234567890,"neg":-0.0}

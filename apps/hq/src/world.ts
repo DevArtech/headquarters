@@ -3,10 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Agent, GarthBrainKind, GarthMessage, GarthState, HqToUi, Notification, Outpost, Schedule, Settings, Snapshot, Surface, Task } from "@hq/protocol";
-import type { TaskEvent } from "@hq/protocol";
+import type { ExpertView, TaskEvent } from "@hq/protocol";
 import { Outpost as OutpostSchema, newId } from "@hq/protocol";
+import { CanvasStore } from "./canvas.js";
+import { LookBroker } from "./canvas-look.js";
+import type { CarAnnouncement } from "./car-announcements.js";
+import type { PaperlessPending } from "./paperless.js";
+import type { UsageWake } from "./usage-wakes.js";
 import { ARCHIVE_AFTER, archiveTasks, capNotifications, dailyBackup, localDay, preMigrationBackup } from "./data-retention.js";
 import { MAX_EVENTS, TAIL_EVENTS, TaskLog, fsyncDir, isTerminal, lostHeldText, rememberTerminal, terminalKey, type StoredTask } from "./task-log.js";
+import { UsageStore, type UsageState } from "./usage.js";
 
 export interface BrainChoice {
   kind: GarthBrainKind;
@@ -22,7 +28,11 @@ export interface Channel {
   brain?: BrainChoice; // unset = the operator's last choice, else the default
   sessionId?: string; // Claude Code
   codexThread?: string; // Codex
+  codexProvider?: string; // the model provider codexThread is on (unset: Codex's built-in); Codex resumes a thread only under its own
+  brainLeft?: Partial<Record<GarthBrainKind, number>>; // when the channel last moved off each brain: one coming back gets only what came after (brain-pack.ts)
   acpSession?: string; // Antigravity
+  localSession?: string; // the Local brain: its own Claude Code session, so the Claude Code brain's never goes to the local server
+  localModel?: string; // the Local brain model localSession was made with: a new model gets a fresh session, not the old one's claims
   cursorAgent?: string; // Cursor
   transcript: GarthMessage[];
   surfaces?: Surface[]; // panels G.A.R.T.H. has on screen here (show_ui), newest first
@@ -32,7 +42,7 @@ export interface Channel {
 /** A G.A.R.T.H. turn waiting behind its channel's current one ([event], [scheduled], operator messages…). */
 export interface PendingTurn {
   text: string;
-  cause?: { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean; car?: boolean };
+  cause?: { operator: boolean; taskId?: string; scheduled?: boolean; noCall?: boolean; phone?: boolean; car?: boolean; guest?: string };
   ts: number;
   notice?: boolean; // HQ's own report of a stopped or interrupted turn: if this one goes the same way, it isn't reported in turn
 }
@@ -101,6 +111,10 @@ interface Persisted {
   outposts?: RememberedOutpost[]; // remote outposts HQ has seen, restored as offline; absent in older files
   push?: PushState; // Web Push keys and subscriptions (push.ts); absent in older files
   clientMessageIds?: string[]; // operator messages already accepted, oldest first; absent in older files
+  usage?: UsageState; // the latest subscription usage per account (usage.ts); absent in older files
+  carAnnouncements?: CarAnnouncement[]; // what car_say has queued, so a restart loses none (car-announcements.ts); absent in older files
+  paperlessPending?: PaperlessPending[]; // Paperless uploads whose sharing with the operator isn't confirmed yet (paperless.ts); absent in older files
+  usageWakes?: UsageWake[]; // work a usage limit dropped, and when to wake G.A.R.T.H. to resume it (usage-wakes.ts); absent in older files
   // older formats, migrated
   brainDefault?: BrainChoice;
   voice?: { voice: string; speed: number };
@@ -133,8 +147,16 @@ export class World extends EventEmitter {
   speaker?: string;
   /** When the operator last had a page open (kept fresh while one is): the briefing on their next visit covers what happened since. */
   lastSeen?: number;
+  /** G.A.R.T.H.'s full-screen windows, in a file of their own and never in a snapshot beyond the pointer (canvas.ts). */
+  canvas: CanvasStore;
+  /** canvas_look: one snapshot of the coworking canvas from the page the operator is using, on request only (canvas-look.ts). */
+  look: LookBroker;
+  /** Set by api.ts, for the tool that uses the operator's reset allowance. */
+  resetBurner?: { burnAllowed(): Promise<{ used: boolean; reason: string; remaining: number; left?: number }>; allowance(): { remaining: number; until: number } | undefined };
   /** Pages connected right now (api.ts). Never saved. */
   pages = 0;
+  /** How much is queued for pages, for the memory log (api.ts). Counts only. */
+  uiStats: () => object = () => ({});
   /** Brains installed on this machine, preferred first (set by G.A.R.T.H. at boot). */
   brains: GarthBrainKind[] = [];
   /** Operator settings: defaults for new channels and page loads (see settings.ts). */
@@ -149,8 +171,17 @@ export class World extends EventEmitter {
    * drained restart has none): G.A.R.T.H. reports it rather than replaying it, since it may have had side effects.
    */
   inFlightTurns = new Map<string, PendingTurn>();
+  carAnnouncements: CarAnnouncement[] = [];
+  /** Paperless uploads still to be confirmed visible to the operator's account, so a restart resumes them (paperless.ts). */
+  paperlessPending: PaperlessPending[] = [];
+  /** Work a usage limit dropped, one record per reset, until G.A.R.T.H. is woken to resume it (usage-wakes.ts). Never in snapshots. */
+  usageWakes: UsageWake[] = [];
   /** Web Push: the VAPID key pair HQ generated and the browsers subscribed to phone notifications (push.ts). Never in snapshots. */
   push: PushState = { subscriptions: [] };
+  /** Subscription usage per account, as the outposts report it (usage.ts). */
+  usage = new UsageStore();
+  /** The Experts, as the graph shows them (experts/runtime.ts keeps it fresh). Never saved. */
+  experts: ExpertView[] = [];
   /** Client ids of operator messages already accepted, oldest first, so a resend from a page's outbox can't start a second turn. Never in snapshots. */
   private clientMessageIds = new Set<string>();
 
@@ -162,7 +193,7 @@ export class World extends EventEmitter {
   private file: string;
   private saveTimer: NodeJS.Timeout | null = null;
   private savedAt = 0;
-  private dataDir: string;
+  readonly dataDir: string;
   /** Each task's events on disk (task-log.ts). Memory and hq.json keep the last few. */
   private log: TaskLog;
   private backupDay?: string; // the day of the last daily backup this process knows of
@@ -174,6 +205,8 @@ export class World extends EventEmitter {
   /** opts.embeddedOutpost: this HQ runs hq-local in its own process, so hq-local agents from before it booted are dead. */
   constructor(dataDir: string, opts: { embeddedOutpost?: boolean } = {}) {
     super();
+    this.canvas = new CanvasStore((msg) => this.toUi(msg), Date.now, path.join(dataDir, "canvas.json"));
+    this.look = new LookBroker({ send: (msg) => this.toUi(msg) });
     this.file = path.join(dataDir, "hq.json");
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -186,7 +219,8 @@ export class World extends EventEmitter {
           // anything that was running when HQ died: with the outpost embedded in HQ its agent died with HQ; on any
           // other outpost (the standalone hq-local included) it may still be going, so it waits for that outpost to
           // report back (Tasks settles it)
-          if (t.status === "running" || t.status === "queued" || t.status === "reconnecting") {
+          // a task whose work was landing (being reviewed or merged back) has no agent to wait for: Tasks carries on with it
+          if ((t.status === "running" && !t.landing) || t.status === "queued" || t.status === "reconnecting") {
             if (t.outpostId === LOCAL_OUTPOST && opts.embeddedOutpost) {
               if (t.held?.kind === "result") t.status = "done", (t.result = lostHeldText(t.held));
               else t.status = "failed", (t.error = t.held ? lostHeldText(t.held) : "HQ restarted");
@@ -220,6 +254,7 @@ export class World extends EventEmitter {
           const subs = Array.isArray(p.push.subscriptions) ? p.push.subscriptions.filter((x) => x?.endpoint && x.keys?.p256dh && x.keys.auth) : [];
           this.push = { ...(p.push.vapid?.publicKey && p.push.vapid.privateKey ? { vapid: p.push.vapid } : {}), subscriptions: subs };
         }
+        this.usage.load(p.usage);
         if (Array.isArray(p.clientMessageIds)) this.clientMessageIds = new Set(p.clientMessageIds.filter((x) => typeof x === "string").slice(-MAX_CLIENT_MESSAGE_IDS));
         for (const s of p.schedules ?? []) if (s?.id && Number.isFinite(s.nextAt)) this.schedules.set(s.id, s);
         for (const [id, list] of Object.entries(p.pendingTurns ?? {})) {
@@ -227,6 +262,9 @@ export class World extends EventEmitter {
           if (turns.length) this.pendingTurns.set(id, turns);
         }
         for (const [id, t] of Object.entries(p.inFlightTurns ?? {})) if (typeof t?.text === "string") this.inFlightTurns.set(id, t);
+        if (Array.isArray(p.carAnnouncements)) this.carAnnouncements = p.carAnnouncements.filter((a) => Number.isSafeInteger(a?.id) && typeof a.text === "string" && Number.isFinite(a.expires));
+        if (Array.isArray(p.paperlessPending)) this.paperlessPending = p.paperlessPending.filter((x) => typeof x?.taskId === "string" && Number.isFinite(x.since));
+        if (Array.isArray(p.usageWakes)) this.usageWakes = p.usageWakes.filter((w) => typeof w?.id === "string" && Number.isFinite(w.resetsAt) && Array.isArray(w.items));
         this.settings = {
           ...this.settings,
           ...(p.brainDefault ? { brain: p.brainDefault.kind, model: p.brainDefault.model } : {}),
@@ -371,7 +409,7 @@ export class World extends EventEmitter {
 
   /** A task as anything outside HQ sees it: without what only dedupe needs, and counting the events it can actually return. */
   taskView(task: StoredTask): Task {
-    const { terminals: _t, held: _h, heldSettled: _s, ...rest } = task;
+    const { terminals: _t, held: _h, heldSettled: _s, lost: _l, ...rest } = task;
     return { ...rest, eventCount: Math.min(task.eventCount ?? task.events.length, MAX_EVENTS) };
   }
 
@@ -435,6 +473,9 @@ export class World extends EventEmitter {
       },
       settings: this.settings,
       schedules: [...this.schedules.values()].sort((a, b) => a.nextAt - b.nextAt),
+      usage: this.usage.view(this.outposts.values()),
+      ...(this.canvas.pointer() ? { canvas: this.canvas.pointer() } : {}),
+      ...(this.experts.length ? { experts: this.experts } : {}),
     };
   }
 
@@ -477,6 +518,7 @@ export class World extends EventEmitter {
 
   /** Write any pending change now (on shutdown, so nothing from the last second or so is lost). */
   flush() {
+    this.canvas.flush();
     this.log.flushSync();
     if (!this.saveTimer) return;
     clearTimeout(this.saveTimer);
@@ -487,6 +529,15 @@ export class World extends EventEmitter {
   saveNow() {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.save();
+  }
+
+  /**
+   * saveNow, but a write that fails throws instead of being logged and passed over: for a caller that marks something as done only once
+   * it is on disk (a pilot run's announcement, pilot-human-check.ts). Every other save keeps saveNow's way.
+   */
+  saveNowOrThrow() {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.save(true);
   }
 
   /** Save soon without broadcasting a snapshot (for state the UI doesn't show, like G.A.R.T.H.'s queue). */
@@ -580,7 +631,7 @@ export class World extends EventEmitter {
     }
   }
 
-  private save() {
+  private save(strict = false) {
     this.saveTimer = null;
     this.savedAt = Date.now();
     const p: Persisted = {
@@ -600,6 +651,10 @@ export class World extends EventEmitter {
         .map(({ status: _s, load: _l, authRejected: _r, authRejectedAt: _ra, usingPreviousToken: _p, ...o }): RememberedOutpost => o),
       push: this.push,
       clientMessageIds: [...this.clientMessageIds],
+      usage: this.usage.toJSON(),
+      ...(this.carAnnouncements.length ? { carAnnouncements: this.carAnnouncements } : {}),
+      ...(this.paperlessPending.length ? { paperlessPending: this.paperlessPending } : {}),
+      ...(this.usageWakes.length ? { usageWakes: this.usageWakes } : {}),
     };
     // atomic: write a temp file and rename it over the old one, so a restart mid-save can never leave a
     // half-written hq.json; the previous good copy is kept as hq.json.bak
@@ -611,6 +666,7 @@ export class World extends EventEmitter {
       fs.renameSync(tmp, this.file);
     } catch (err) {
       console.error("[world] save failed:", err);
+      if (strict) throw err;
     }
   }
 

@@ -1,0 +1,32 @@
+{
+  "model": "gpt-5.5-codex",
+  "instructions": "You are Codex, based on GPT-5. You are running as a coding agent...",
+  "input": [
+    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<permissions instructions>\nsandbox: workspace-write\n</permissions instructions>"}]},
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/home/x/hq</cwd>\n</environment_context>"}]},
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list the files"}, {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "auto"}]},
+    {"type": "reasoning", "id": "rs_68a1", "summary": [{"type": "summary_text", "text": "**Listing files**"}], "content": null, "encrypted_content": "gAAAAABo0hX1kQ2e7vXlZ..."},
+    {"type": "function_call", "id": "fc_68a2", "name": "shell", "arguments": "{\"command\":[\"bash\",\"-lc\",\"ls\"],\"workdir\":\"/home/x/hq\"}", "call_id": "call_Vd3r2"},
+    {"type": "function_call_output", "call_id": "call_Vd3r2", "output": "{\"output\":\"a\\nb\\n\",\"metadata\":{\"exit_code\":0,\"duration_seconds\":0.1}}"},
+    {"type": "custom_tool_call", "id": "ctc_1", "status": "completed", "call_id": "call_p1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch\n"},
+    {"type": "custom_tool_call_output", "call_id": "call_p1", "output": "Success."},
+    {"type": "local_shell_call", "id": "lsh_1", "call_id": "call_l1", "status": "completed", "action": {"type": "exec", "command": ["ls"], "env": {}}},
+    {"type": "message", "role": "assistant", "id": "msg_1", "content": [{"type": "output_text", "text": "Two files: a and b.", "annotations": [], "logprobs": []}]},
+    {"role": "user", "content": "thanks"},
+    {"type": "item_reference", "id": "msg_0"}
+  ],
+  "tools": [
+    {"type": "function", "name": "shell", "description": "Runs a shell command", "strict": false, "parameters": {"type": "object", "properties": {"command": {"type": "array", "items": {"type": "string"}}}, "required": ["command"], "additionalProperties": false}},
+    {"type": "custom", "name": "apply_patch", "description": "patch", "format": {"type": "grammar", "syntax": "lark", "definition": "start: begin_patch"}},
+    {"type": "web_search"}
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "reasoning": {"effort": "medium", "summary": "auto"},
+  "store": false,
+  "stream": true,
+  "include": ["reasoning.encrypted_content"],
+  "prompt_cache_key": "0199a4c2-7b1e-7f30-9a6c-2f6e0c1d3b4a",
+  "text": {"verbosity": "low"},
+  "previous_response_id": "resp_68a0f1"
+}

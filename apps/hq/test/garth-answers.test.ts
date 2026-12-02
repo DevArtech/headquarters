@@ -51,7 +51,9 @@ const respond = (turn) => {
   say({ type: "result", subtype: "success", is_error: false, result: "" });
 };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const turn = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const turn = msg.message.content;
   fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ turn }) + "\\n");
   if (!turn.includes("WAIT")) return respond(turn);
   const until = setInterval(() => {

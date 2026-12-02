@@ -29,7 +29,9 @@ const readline = require("node:readline");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ started: process.pid }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (text.startsWith("HANG")) return;
   const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
@@ -79,7 +81,7 @@ test("the report of an interrupted turn dying too ends it: nothing loops", async
   fs.writeFileSync(path.join(s.bin, "claude"), `#!${process.execPath}
 const fs = require("node:fs");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
-require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ turn: JSON.parse(line).message.content }) + "\\n"));
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => JSON.parse(line).type !== "control_request" && fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ turn: JSON.parse(line).message.content }) + "\\n"));
 setInterval(() => {}, 60000);
 `, { mode: 0o755 });
   const second = await s.startHq();
@@ -118,26 +120,29 @@ test("the watchdog stops a stuck turn, tells the operator, and the channel carri
 const transcript = async (s: Sandbox, id: string) =>
   (await s.state()).garth.channels.find((c: { id: string }) => c.id === id).transcript as Array<{ role: string; text: string }>;
 
-test("reboot stops every channel's work, drops what was queued, and runs General's last message again", async () => {
+test("reboot stops every channel's work, and runs General's last message again", async () => {
   const s = sandbox();
   hangingBrain(s);
   const hq = await s.startHq();
   const { id } = (await (await s.api("/api/channels", { json: {} })).json()) as { id: string };
   await s.api("/api/garth", { json: { text: "HANG in the other channel", channelId: id } });
-  await s.api("/api/garth", { json: { text: "queued behind it", channelId: id } });
   await s.api("/api/garth", { json: { text: "HANG in General" } });
-  await s.api("/api/garth", { json: { text: "the last message" } });
   await waitFor("both turns to reach their brains", () => s.turns().includes("HANG in the other channel") && s.turns().includes("HANG in General"), { logs: hq.logs });
   const startsBefore = s.brainStarts();
+  // these go into the turns under way, on the same processes
+  await s.api("/api/garth", { json: { text: "steered into it", channelId: id } });
+  await s.api("/api/garth", { json: { text: "the last message" } });
+  await waitFor("both steers to reach the running brains", () => s.turns().includes("steered into it") && s.turns().includes("the last message"), { logs: hq.logs });
+  assert.equal(s.brainStarts(), startsBefore, "a steer started a process of its own");
 
   await s.api("/api/garth", { json: { text: "Reboot.", channelId: id } });
 
-  await waitFor("General's last message to run on a new process", () => s.turns().includes("the last message") && s.brainStarts() > startsBefore, { logs: hq.logs });
+  await waitFor("General's last message to run on a new process", () => s.turns().filter((t) => t === "the last message").length === 2 && s.brainStarts() > startsBefore, { logs: hq.logs });
   await waitFor("nothing left in flight", () => !saved(s).inFlightTurns);
   await sleep(500);
   const turns = s.turns();
-  assert.equal(turns.filter((t) => t === "the last message").length, 1);
-  assert.ok(!turns.includes("queued behind it"), "another channel's queue ran");
+  assert.equal(turns.filter((t) => t === "the last message").length, 2, "once steered into the stopped turn, once run again");
+  assert.equal(turns.filter((t) => t === "steered into it").length, 1, "another channel's message ran again");
   assert.equal(turns.filter((t) => t === "HANG in General").length, 1, "the stopped turn was retried");
   assert.ok(!turns.some((t) => /reboot/i.test(t)), "the command reached a brain");
   assert.deepEqual(saved(s).pendingTurns, {});

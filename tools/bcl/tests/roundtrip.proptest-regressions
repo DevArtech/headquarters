@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b7965c77aba64c9b41a4000f81720322d09099e9ab619343f0ad68063c85942a # shrinks to v = Object {"instructions": Number(7), "model": String("m"), "input": String("")}
+cc ff5db7a32810bd5b102978d942048146e1c521c9e0ef0cddefcc446b4d3204ca # shrinks to v = Object {"model": String("m"), "messages": Array [Object {"role": String("assistant"), "content": Number(7), "tool_calls": Null}]}
+cc 3abb4cd1e43a3098c7257b5d2dfa0d9749611b28e0bf9eeba72f30edf222ebe5 # shrinks to v = Object {"model": String("m"), "messages": Array [Object {"role": String("user"), "content": Number(7)}]}

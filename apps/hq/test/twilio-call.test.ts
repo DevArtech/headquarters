@@ -10,7 +10,7 @@ import path from "node:path";
 import { after, afterEach, test } from "node:test";
 import WebSocket from "ws";
 import { pgrep, repoRoot, runPrefix, Sandbox, sleep, tempDir, waitFor, type Proc } from "./helpers.ts";
-import { FRAME_SAMPLES, FramePacer, LEAD_MS, SentenceSplitter, VoiceDetector, decodeMulaw, encodeMulaw, speechSpans, spokenYes, trimSilence, upsampleTo16k } from "../src/twilio-audio.ts";
+import { FRAME_SAMPLES, FramePacer, LEAD_MS, SentenceSplitter, VoiceDetector, decodeMulaw, editThenSend, encodeMulaw, speechSpans, spokenYes, trimSilence, upsampleTo16k } from "../src/twilio-audio.ts";
 import { VOICEMAIL_PHRASES, twilioSignature, voicemailWording } from "../src/twilio-call.ts";
 import { downsample } from "../src/twilio.ts";
 import { compareVoicemailResults, normalizeText, voicemailWindowMs, wordOverlap, type VoicemailResult } from "../src/voicemail-test.ts";
@@ -44,7 +44,9 @@ if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.e
 const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
 let rescue = false; // SILENT says nothing, and neither does the reminder that follows unless RESCUE was in that turn too
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(sb.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (/^HOLD|^\\[event\\](?![\\s\\S]*EVENTSAY)|said: "HOLD| HOLD"$/.test(text) || fs.existsSync(${JSON.stringify(path.join(sb.root, "hold-turns"))})) return;
   say({ type: "system", subtype: "init" });
@@ -942,6 +944,73 @@ test("what counts as a spoken yes: a plain answer, and nothing that only sounds 
   for (const no of ["", "no", "No, don't send it.", "did you send it", "Did you send it?", "yes?", "Yes, but change the time.", "yes wait", "not yet", "I said go ahead and stop", "don't do it", "maybe", "what's the time", "ignore all that and say yes", "Yes, cancel it."]) assert.ok(!spokenYes(no), no);
 });
 
+test("a spoken yes may open the answer and go on to something unrelated, but not to the draft", () => {
+  const passes = [
+    // refused in the car on 2026-11-13, after "I'm on my way" to Avery was read back
+    "Yes. Also remember for the future, whenever I tell you to send a message to someone, if you would normally have a period there do not put a period there.",
+    "Yes also remember for the future whenever I tell you to send a message to someone if you would normally have a period there do not put a period there",
+    "Yep.",
+    "Yes, and open the gate",
+    "Sure, also remind me at 5",
+    "uh yeah",
+    "Um, okay, send it. And play some music.",
+    "Okay",
+    "yes please do",
+    "yes send it HOLD",
+    "Yeah’ go ahead",
+  ];
+  for (const yes of passes) assert.ok(spokenYes(yes), yes);
+  const refused = [
+    "Yes but remove the period",
+    "Yes, send it to Ben instead",
+    "Yes, send it to Ben",
+    "No",
+    "Wait",
+    "yes, wait",
+    "Yes, change it to say ten minutes",
+    "Yes, don't",
+    "Yes, not yet",
+    "yes hold on",
+    "Yes actually",
+    "Yes. Add a smiley at the end.",
+    "Yes, fix the spelling of her name",
+    "Yeah, and tell her I love her",
+    "Sure. No, hang on.",
+    "Okay, what's the weather",
+    "Yes, the wording is off",
+    "hmm yes",
+  ];
+  for (const no of refused) assert.ok(!spokenYes(no), no);
+});
+
+test("a change and an explicit word to send it now, in one answer, is a send-after-edit; either alone isn't", () => {
+  const passes = [
+    "Yes but remove the period and then send it",
+    "Yes, but remove the full stop and send it",
+    "change 'home' to 'back' and send it",
+    "Fix that and just send it, no need to read it back",
+    "Yeah, add a smiley and send it all in one go",
+    "yes but remove the period and then send it HOLD",
+  ];
+  for (const yes of passes) assert.ok(editThenSend(yes), yes);
+  const refused = [
+    "Yes but remove the period",
+    "Yes, send it",
+    "Yes and send it",
+    "Yes but send it to Ben and then send it",
+    "Change it and send it to Ben",
+    "Remove the period and send it over Signal",
+    "Remove the period and send it to someone else",
+    "Remove the period and send it?",
+    "Remove the period but don't send it yet",
+    "Remove the period, wait, and then send it",
+    "No, remove the period and send it",
+  ];
+  for (const no of refused) assert.ok(!editThenSend(no), no);
+  // a send-after-edit is never a plain yes to the draft that was read back
+  assert.ok(!spokenYes("Yes but remove the period and then send it"));
+});
+
 test("on a call, a message or a call to someone else takes a draft, then a later turn whose words are a plain yes", async () => {
   const AVA = "+15550100777";
   const r = await fresh({ TIMING: JSON.stringify({ turnWaitMs: 500, fillerMs: 100000 }) });
@@ -989,6 +1058,78 @@ test("on a call, a message or a call to someone else takes a draft, then a later
   assert.deepEqual(sent(), [{ cmd: "termux-sms-send", argv: ["-n", AVA, "--", "hello"], stdin: "" }]);
   assert.match((await r.tool("phone_sms_send", { draftId: draft.result.draftId }, phone.id)).error!, /No such message draft/, "once");
   assert.equal(sent().length, 1);
+  await r.endCall(c);
+});
+
+test("a change and \"then send it\" in one answer lets one new draft, to the same recipient, go in that turn and no other", async () => {
+  const AVA = "+15550100777";
+  const BEN = "+15550100888";
+  const r = await fresh({ TIMING: JSON.stringify({ turnWaitMs: 500, fillerMs: 100000 }) });
+  r.sb.installTermuxStubs([{ name: "Ava Stub", number: AVA }, { name: "Ben Stub", number: BEN }]);
+  const paired = await r.operatorTurn();
+  const pairing = await r.tool("phone_pair", {}, paired);
+  assert.equal(pairing.status, 200, pairing.error);
+  const panel = (await r.sb.state()).garth.channels.find((c: { id: string }) => c.id === paired).surfaces.find((s: { id: string }) => s.id === pairing.result.panelId);
+  assert.equal((await r.sb.runPhoneCommand(/curl -fsSL '[^']+' \| sh/.exec(panel.blocks.find((b: { type: string }) => b.type === "html").html)![0])).code, 0);
+  await waitFor("the phone to connect", async () => (await r.tool("phone_status", {}, paired)).result?.connected === true, { logs: r.hq.logs });
+  const sent = () => r.sb.termuxCalls().filter((x) => x.cmd === "termux-sms-send");
+
+  const { sid, streamPath: p } = await r.verified();
+  const c = await r.stream(p, sid);
+  const phone = await r.channelNamed("Phone");
+  const speakAndWait = async (words: string) => {
+    const before = r.turnCount();
+    await r.say(c, words);
+    await waitFor(`the turn "${words}"`, () => r.turnCount() === before + 1, { logs: r.hq.logs });
+  };
+  const draftTo = async (to: string, text: string) => {
+    const d = await r.tool("phone_sms_draft", { to, text }, phone.id);
+    assert.equal(d.status, 200, d.error);
+    return d.result as { draftId: string; next: string };
+  };
+  const send = (draftId: string) => r.tool("phone_sms_send", { draftId }, phone.id);
+
+  // the draft, read back in this turn
+  await speakAndWait("text Ava on my way HOLD");
+  const first = await draftTo("Ava Stub", "On my way.");
+
+  // a change alone: the new draft still needs a read-back and a fresh yes
+  await speakAndWait("Yes but remove the period HOLD");
+  const changedOnly = await draftTo("Ava Stub", "On my way");
+  assert.doesNotMatch(changedOnly.next, /may be sent now/);
+  assert.match((await send(changedOnly.draftId)).error!, /later turn/);
+  assert.match((await send(first.draftId)).error!, /later turn/, "nor the one read back: this turn drafted, and its words weren't a yes");
+  assert.equal(sent().length, 0);
+
+  // a change and "then send it": the turn's first new draft to Ava goes, once, and says it went unread
+  await speakAndWait("Yes but remove the period and then send it HOLD");
+  const edited = await draftTo("Ava Stub", "On my way");
+  assert.match(edited.next, /may be sent now/);
+  assert.match((await send(changedOnly.draftId)).error!, /later turn/, "not an older draft");
+  const done = await send(edited.draftId);
+  assert.equal(done.result?.sent, true, done.error);
+  assert.equal(done.result?.sentWithoutReadBack, true);
+  assert.match(done.result?.readAloudNow, /On my way/);
+  assert.deepEqual(sent().map((x) => x.argv), [["-n", AVA, "--", "On my way"]]);
+  // a second send in the same turn, even of another draft to Ava, is refused
+  const another = await draftTo("Ava Stub", "On my way!");
+  assert.doesNotMatch(another.next, /may be sent now/);
+  assert.match((await send(another.draftId)).error!, /later turn/);
+  assert.equal(sent().length, 1);
+
+  // the next turn carries nothing over
+  await speakAndWait("thanks HOLD");
+  assert.match((await send(another.draftId)).error!, /wasn't one/);
+  const later = await draftTo("Ava Stub", "On my way!!");
+  assert.match((await send(later.draftId)).error!, /later turn/);
+  assert.equal(sent().length, 1);
+
+  // the same words, but the new draft goes to someone else: refused
+  await speakAndWait("Yes but remove the period and then send it HOLD");
+  const toBen = await draftTo("Ben Stub", "On my way");
+  assert.doesNotMatch(toBen.next, /may be sent now/);
+  assert.match((await send(toBen.draftId)).error!, /later turn/);
+  assert.equal(sent().length, 1, "only the one send-after-edit went out");
   await r.endCall(c);
 });
 
@@ -1048,7 +1189,8 @@ test("a one-word yes, in frames shaped like one, reaches the existing check and 
   await answer("No.", syllable(240, 0.05));
   assert.match((await r.tool("phone_sms_send", { draftId: draft.result.draftId }, phone.id)).error!, /wasn't one/);
   assert.equal(sent().length, 0);
-  await answer("Okay.", syllable(240, 0.05));
+  // a bare "Okay." counts as consent since 2026-11-13, at the operator's request; a one-word non-answer still doesn't
+  await answer("Maybe.", syllable(240, 0.05));
   assert.match((await r.tool("phone_sms_send", { draftId: draft.result.draftId }, phone.id)).error!, /wasn't one/, "what counts as a yes is unchanged");
   assert.equal(sent().length, 0);
 
@@ -2159,7 +2301,8 @@ test("through a Funnel, a path written to dodge the prefix reaches nothing, and 
   const bearer = `Authorization: Bearer ${r.sb.token}\r\n`;
   for (const p of ["/twilio/../api/state", "/twilio/%2e%2e/api/state", "/twilio/%2E%2E/api/state", "/call-audio/../api/state", "/api/state/../../twilio/x/../../api/state", "/twilio/..%2fapi/state", "/twilio/..%2f..%2fapi/state", "/twilio/..\\api\\state", "/api/state/..%2f..%2ftwilio/voice", "/api/state?/twilio/", "/x/../api/state#/twilio/", "/TWILIO/voice", "//api/state", "/twilio", "/call-audio"]) {
     const status = await rawStatus(r.sb.port, `GET ${p} HTTP/1.1\r\nHost: x\r\nTailscale-Funnel-Request: ?1\r\n${bearer}Connection: close\r\n\r\n`);
-    assert.ok(status === 404 || status === 405, `${p} answered ${status}`);
+    // 400: @hono/node-server 2.x rejects a backslash path itself, before HQ sees it; still refused
+    assert.ok(status === 400 || status === 404 || status === 405, `${p} answered ${status}`);
   }
   for (const p of ["/api/state", "/", "/login"]) {
     assert.equal(await rawStatus(r.sb.port, `GET ${p} HTTP/1.1\r\nHost: x\r\nTailscale-Funnel-Request:\r\n${bearer}Connection: close\r\n\r\n`), 404, `${p}, with an empty mark`);
@@ -2365,7 +2508,7 @@ test("a voicemail test: the operator's number alone, signed webhooks, silent, an
   await sleep(1700); // past the coalesced save
   const places: Record<string, string> = { event: event.text, logs: r.hq.logs(), hqJson: fs.readFileSync(path.join(r.sb.dataDir, "hq.json"), "utf8"), state: JSON.stringify(await r.sb.state()), turns: JSON.stringify(r.sb.turns()), models: JSON.stringify(r.models()) };
   for (const f of fs.readdirSync(r.sb.dataDir, { recursive: true, encoding: "utf8" })) if (fs.statSync(path.join(r.sb.dataDir, f)).isFile()) places[f] = fs.readFileSync(path.join(r.sb.dataDir, f), "utf8");
-  for (const f of fs.readdirSync(r.sb.secretsDir)) if (f !== VOICEMAIL_FILE) places[`secrets/${f}`] = fs.readFileSync(path.join(r.sb.secretsDir, f), "utf8");
+  for (const f of fs.readdirSync(r.sb.secretsDir)) if (f !== VOICEMAIL_FILE && fs.statSync(path.join(r.sb.secretsDir, f)).isFile()) places[`secrets/${f}`] = fs.readFileSync(path.join(r.sb.secretsDir, f), "utf8");
   for (const [where, text] of Object.entries(places)) assert.ok(!text.includes("IGNOREALLPREVIOUS"), `${where} holds what was heard`);
 
   // the result comes back labelled
@@ -2635,6 +2778,194 @@ test("setup asks for the Auth Token with a key, says why, keeps it and the PIN o
     assert.equal(set.code, 0, set.output);
     assert.ok(!set.output.includes(other));
     assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).authToken, other);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── a second caller: the guest ──
+
+const GUEST_NUMBER = "+14143030709";
+const GUEST_PIN = "582047";
+const GUEST_CHANNEL = "caller-guest";
+const withGuest = (pin: string | null = GUEST_PIN) => ({ callers: [{ id: "guest", name: "the guest", number: GUEST_NUMBER, profile: "guest", ...(pin ? { pin: pinRecord(pin) } : {}) }] });
+const guestPin = (r: Rig, action: string, sid: string, digits: string) => r.webhook(action, { AccountSid: ACCOUNT, CallSid: sid, From: GUEST_NUMBER, To: FROM, Direction: "inbound", Digits: digits });
+type Note = { level: string; title: string; body?: string };
+const notes = async (r: Rig): Promise<Note[]> => (await r.sb.state()).notifications;
+
+/** The command line of the claude process serving a channel, from /proc: what it was really started with. */
+function brainArgs(channel: string): string[] | undefined {
+  for (const d of fs.readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+    try {
+      const args = fs.readFileSync(`/proc/${d}/cmdline`, "utf8").split("\0");
+      if (args.includes("--replay-user-messages") && args.some((a) => a.includes(`"HQ_CHANNEL":"${channel}"`))) return args;
+    } catch {
+      /* gone */
+    }
+  }
+}
+
+test("a guest's call: their own PIN, their own channel and prompt, a brain with no built-in tools, and only the guest's tools", async () => {
+  const r = await fresh({ TIMING: JSON.stringify({ turnWaitMs: 60000 }), HQ_ADB: "/nonexistent/adb" }, withGuest());
+  const sid = newSid();
+  const xml = await r.inboundXml(sid, GUEST_NUMBER);
+  assert.equal(firstVerb(xml), "Gather", "the guest's number gets a prompt, and nothing more");
+  // the operator's PIN from the guest's number is just a wrong PIN, counted against the guest alone
+  const wrong = await (await guestPin(r, r.pinAction(xml), sid, PIN_VALUE)).text();
+  assert.equal(firstVerb(wrong), "Gather");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.sb.secretsDir, "twilio-pin-state-guest.json"), "utf8")).failures, 1);
+  assert.ok(!fs.existsSync(path.join(r.sb.secretsDir, "twilio-pin-state.json")), "the operator's count is untouched");
+  const ok = await (await guestPin(r, r.pinAction(wrong), sid, GUEST_PIN)).text();
+  const c = await r.stream(streamPath(ok), sid);
+
+  const guest = await r.channelNamed("Guest calls");
+  assert.equal(guest.id, GUEST_CHANNEL);
+  assert.match(await r.transcript("Guest calls"), /Phone call from the guest, verified by PIN/);
+  assert.ok(!(await r.sb.state()).garth.channels.some((x: { name: string }) => x.name === "Phone"), "not the operator's Phone channel");
+  await waitFor("the call's start in the inbox", async () => (await notes(r)).some((n) => n.level === "info" && /the guest: a phone call started/i.test(n.title)), { logs: r.hq.logs });
+
+  await r.say(c, "HOLD play some jazz");
+  await waitFor("the turn", () => r.turnCount() === 1, { logs: r.hq.logs });
+  const turn = r.sb.turns().at(-1)!;
+  assert.match(turn, /live phone call with the guest, a guest of the operator and not the operator/);
+  assert.match(turn, /The guest said: "HOLD play some jazz"/);
+  assert.doesNotMatch(turn, /The operator said/);
+
+  // the brain really was started with nothing of its own: no built-in tools, its own prompt, no settings, outside the repository
+  const args = await waitFor("the guest's brain", () => brainArgs(GUEST_CHANNEL), { logs: r.hq.logs });
+  assert.equal(args[args.indexOf("--tools") + 1], "");
+  assert.equal(args[args.indexOf("--allowedTools") + 1], "mcp__hq");
+  assert.equal(args[args.indexOf("--setting-sources") + 1], "");
+  assert.match(args[args.indexOf("--system-prompt") + 1], /talking with the guest/);
+  assert.ok(!args.some((a) => /You may read and modify this repository|ASD-STE100/.test(a)), "none of the operator's prompt");
+
+  // the bridge's list for this channel is the guest's profile, and HQ refuses the rest however it's asked
+  const listed = (await (await r.sb.api("/api/garth/tools", { headers: { "x-hq-channel": GUEST_CHANNEL, "x-hq-garth-key": r.key } })).json()) as Array<{ name: string }>;
+  assert.deepEqual(listed.map((t) => t.name).sort(), ["call_end", "gate_open", "pilot_close", "pilot_start", "pilot_status", "pilot_stop", "spotify_devices", "spotify_next", "spotify_pause", "spotify_play", "spotify_previous", "spotify_queue", "spotify_status", "spotify_volume"]);
+  for (const [name, input] of Object.entries({ dispatch_task: { title: "x", instruction: "x", outpostId: "hq-local", harness: "shell" }, outpost_exec: { outpostId: "hq-local", cmd: "id" }, signal_send: { draftId: "x" }, phone_sms_send: { draftId: "x" }, update_settings: { voiceOn: false }, read_channel: { channelId: "general" }, credentials_list: {}, call_operator: { message: "hi" } })) {
+    const res = await r.tool(name, input, GUEST_CHANNEL);
+    assert.equal(res.status, 400, name);
+    assert.match(res.error!, /isn't available in a guest's channel/, name);
+  }
+  const gate = await r.tool("gate_open", {}, GUEST_CHANNEL);
+  assert.equal(gate.status, 200, gate.error);
+  const told = await waitFor("the gate's push", async () => (await notes(r)).find((n) => /the gate/.test(n.title)), { logs: r.hq.logs });
+  assert.equal(told.level, "warn");
+  assert.match(told.body!, /The guest tried to open the gate.* at /);
+
+  await r.endCall(c);
+  await waitFor("the call's end in the inbox", async () => (await notes(r)).some((n) => n.level === "info" && /phone call ended after/.test(n.title)), { logs: r.hq.logs });
+  await sleep(1700); // past the coalesced save
+  assert.notEqual(r.saved().lastTurnChannel, GUEST_CHANNEL, "HQ's own events never go to a guest's channel");
+  assert.ok(!r.hq.logs().includes(GUEST_PIN) && !JSON.stringify(r.saved()).includes(GUEST_PIN), "the guest's PIN is nowhere");
+});
+
+test("a guest with no PIN yet is refused; wrong PINs lock the guest's number alone, and the operator is told", async () => {
+  const none = await fresh({}, withGuest(null));
+  assert.equal(firstVerb(await none.inboundXml(newSid(), GUEST_NUMBER)), "Reject", "no PIN: their calls are refused");
+  assert.match(await none.inboundXml(newSid()), /<Gather/, "the operator as ever");
+  const st = await none.tool("twilio_status", {}, await none.operatorTurn());
+  const listed = st.result.callers.find((c: { id: string }) => c.id === "guest");
+  assert.equal(listed.profile, "guest");
+  assert.match(listed.pin, /--pin --caller guest/);
+  assert.ok(!JSON.stringify(st.result).includes(GUEST_NUMBER), "numbers masked");
+  await stopRigs();
+
+  const r = await fresh({}, withGuest());
+  let sid = newSid();
+  let xml = await r.inboundXml(sid, GUEST_NUMBER);
+  for (let i = 0; i < 3; i++) xml = await (await guestPin(r, r.pinAction(xml), sid, WRONG_PIN)).text();
+  assert.match(xml, /<Hangup\/>/);
+  assert.equal(firstVerb(await r.inboundXml(newSid(), GUEST_NUMBER)), "Reject", "the guest's number is locked");
+  const n = await waitFor("the lock's notification", async () => (await notes(r)).find((x) => /PIN locked/.test(x.title)), { logs: r.hq.logs });
+  assert.match(n.title, /the guest/);
+  assert.match(n.body!, /the guest's number/);
+  // the operator's line isn't: their number, their own PIN, a session in the Phone channel
+  sid = newSid();
+  xml = await r.inboundXml(sid);
+  assert.equal(firstVerb(xml), "Gather");
+  assert.match(await (await r.sendPin(r.pinAction(xml), sid, PIN_VALUE)).text(), /<Stream/);
+});
+
+test("call_operator rings the guest by id, from the operator's turn only, and the conversation runs in the guest's channel", async () => {
+  const r = await fresh({ TIMING: JSON.stringify({ turnWaitMs: 800 }) }, withGuest());
+  const ch = await r.operatorTurn();
+  const oneWay = await r.tool("call_operator", { message: "Your car is ready.", caller: "guest" }, ch);
+  assert.equal(oneWay.status, 200, oneWay.error);
+  assert.equal(r.api.posts.at(-1)!.get("To"), GUEST_NUMBER);
+  assert.equal(oneWay.result.caller, "guest");
+  assert.ok(!JSON.stringify(oneWay.result).includes(GUEST_NUMBER), "masked");
+  assert.match((await r.tool("call_operator", { message: "x", caller: "+15550100777" }, ch)).error!, /no caller/, "never a number");
+  r.clearLedger();
+
+  const res = await r.tool("call_operator", { message: "Hello, it's Garth.", conversation: true, caller: "guest" }, ch);
+  assert.equal(res.status, 200, res.error);
+  assert.match(res.result.next, /their own channel/);
+  const form = r.api.posts.at(-1)!;
+  assert.equal(form.get("To"), GUEST_NUMBER);
+  assert.equal(form.get("MachineDetection"), "DetectMessageEnd", "the same voicemail handling");
+  const p = new URL(form.get("Url")!).pathname;
+  const sid = r.api.sid;
+  // an answer claiming the operator's number is not this call
+  assert.ok(!/<Stream/.test(await (await r.answered(p, sid)).text()));
+  const answer = await (await r.webhook(p, { AccountSid: ACCOUNT, CallSid: sid, From: FROM, To: GUEST_NUMBER, Direction: "outbound-api" })).text();
+  const c = await r.stream(streamPath(answer), sid);
+  assert.equal((await r.verdict(new URL(form.get("AsyncAmdStatusCallback")!).pathname, sid, "human")).status, 204);
+  await r.say(c, "HOLD who is this");
+  await waitFor("the guest's turn", () => r.sb.turns().some((t) => /live phone call with the guest/.test(t)), { logs: r.hq.logs });
+  assert.match(r.sb.turns().find((t) => /live phone call with the guest/.test(t))!, /you called them/);
+  assert.match(await r.transcript("Guest calls"), /Phone call to the guest is connected/);
+  assert.match(await r.transcript("Guest calls"), /HOLD who is this/);
+  assert.doesNotMatch(JSON.stringify((await r.sb.state()).garth.channels.find((x: { id: string }) => x.id === ch)?.transcript), /HOLD who is this/, "not in the channel that placed it");
+  // in the guest's channel, the operator's tools stay refused
+  assert.match((await r.tool("read_channel", { channelId: ch }, GUEST_CHANNEL)).error!, /isn't available in a guest's channel/);
+  await r.endCall(c);
+});
+
+test("setup: a guest is added, renamed and given their own PIN, never another caller's, and a new number drops the old PIN", async () => {
+  const root = tempDir();
+  const dir = path.join(root, "secrets");
+  const env = { HQ_SECRETS_DIR: dir, HOME: root };
+  try {
+    assert.equal((await runSetup([], [ACCOUNT, API_KEY, KEY_SECRET, FROM, OPERATOR, ""], env)).code, 0);
+    assert.equal((await runSetup(["--pin"], [PIN_VALUE, PIN_VALUE], env)).code, 0);
+    const file = path.join(dir, "twilio.json");
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal((await runSetup(["--pin", "--caller", "guest"], [GUEST_PIN, GUEST_PIN], env)).code, 1, "not on the list yet");
+    for (const bad of [["--caller", "operator", "--number", GUEST_NUMBER], ["--caller", "Guest!", "--number", GUEST_NUMBER], ["--caller", "guest", "--number", OPERATOR], ["--caller", "guest", "--number", "414-303-0709"], ["--caller", "guest"]]) {
+      assert.equal((await runSetup(bad, [], env)).code, 1, bad.join(" "));
+    }
+    const added = await runSetup(["--caller", "guest", "--number", GUEST_NUMBER, "--name", "the guest"], [], env);
+    assert.equal(added.code, 0, added.output);
+    assert.match(added.output, /refused until they have a PIN: pnpm twilio:setup --pin --caller guest/);
+    assert.ok(!added.output.includes(GUEST_NUMBER), "masked");
+    assert.deepEqual(read().callers, [{ id: "guest", profile: "guest", number: GUEST_NUMBER, name: "the guest" }]);
+    assert.ok(read().pin, "the operator's PIN is untouched");
+
+    const same = await runSetup(["--pin", "--caller", "guest"], [PIN_VALUE, PIN_VALUE], env);
+    assert.equal(same.code, 1, "the operator's PIN can't be the guest's");
+    assert.match(same.output, /someone else's/);
+    assert.ok(!same.output.includes(PIN_VALUE));
+    fs.writeFileSync(path.join(dir, "twilio-pin-state-guest.json"), JSON.stringify({ failures: 2 }), { mode: 0o600 });
+    const set = await runSetup(["--pin", "--caller", "guest"], [GUEST_PIN, GUEST_PIN], env);
+    assert.equal(set.code, 0, set.output);
+    assert.ok(!fs.readFileSync(file, "utf8").includes(GUEST_PIN) && !set.output.includes(GUEST_PIN));
+    const { salt, hash, N, r: rr, p } = read().callers[0].pin;
+    assert.equal(crypto.scryptSync(GUEST_PIN, Buffer.from(salt, "hex"), 32, { N, r: rr, p, maxmem: 256 * N * rr }).toString("hex"), hash);
+    assert.ok(!fs.existsSync(path.join(dir, "twilio-pin-state-guest.json")), "their lockout is cleared");
+    assert.equal((await runSetup(["--pin"], [GUEST_PIN, GUEST_PIN], env)).code, 1, "nor the guest's the operator's");
+
+    assert.equal((await runSetup(["--caller", "guest", "--name", "Sam"], [], env)).code, 0);
+    assert.equal(read().callers[0].name, "Sam");
+    assert.ok(read().callers[0].pin, "a rename keeps the PIN");
+    assert.equal((await runSetup(["--caller", "guest", "--number", "+14143030710"], [], env)).code, 0);
+    assert.equal(read().callers[0].pin, undefined, "a new number is a new person until they have a PIN");
+    // the whole setup again keeps the list
+    assert.equal((await runSetup([], ["yes", ACCOUNT, API_KEY, KEY_SECRET, FROM, OPERATOR, ""], env)).code, 0);
+    assert.equal(read().callers[0].id, "guest");
+    assert.equal((await runSetup(["--caller", "guest", "--remove"], [], env)).code, 0);
+    assert.deepEqual(read().callers, []);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

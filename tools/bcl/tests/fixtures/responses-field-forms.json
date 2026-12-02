@@ -1,0 +1,16 @@
+{"model":"m","instructions":null,"input":[
+ {"type":"function_call","name":"shell","call_id":"c1"},
+ {"type":"function_call","call_id":"c2","arguments":null},
+ {"type":"function_call","name":"x","arguments":"{}"},
+ {"type":"custom_tool_call","call_id":"c3","name":"apply_patch"},
+ {"type":"custom_tool_call","call_id":"c4","name":"apply_patch","input":"*** Begin"},
+ {"type":"function_call_output","call_id":"c1"},
+ {"type":"function_call_output","call_id":"c2","output":null},
+ {"type":"function_call_output","call_id":"c3","output":"ok"},
+ {"type":"function_call_output","call_id":"c4","output":[{"type":"input_text","text":"ok"}]},
+ {"type":"function_call_output","output":"no call id"},
+ {"type":"function_call","call_id":5,"name":["odd"]},
+ {"role":"user"},
+ {"role":"user","content":null},
+ {"type":"message","role":"assistant","content":[{"type":"output_text"}]}
+]}

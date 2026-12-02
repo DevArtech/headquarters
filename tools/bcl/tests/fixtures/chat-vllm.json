@@ -1,0 +1,27 @@
+{
+  "model": "Qwen/Qwen3.6-35B-A3B",
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "developer", "content": [{"type": "text", "text": "Prefer tools."}]},
+    {"role": "user", "content": [{"type": "text", "text": "What's the weather? ü"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ", "detail": "low"}}, {"type": "input_audio", "input_audio": {"data": "UklGR", "format": "wav"}}]},
+    {"role": "assistant", "content": null, "reasoning_content": "Call the tool.", "tool_calls": [
+      {"id": "call_abc", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Springfield\"}"}},
+      {"id": "call_def", "type": "function", "function": {"name": "get_time", "arguments": "{}"}, "index": 1}
+    ]},
+    {"role": "tool", "tool_call_id": "call_abc", "content": "{\"temp\": 18.5}"},
+    {"role": "tool", "tool_call_id": "call_def", "content": [{"type": "text", "text": "09:00"}], "name": "get_time"},
+    {"role": "assistant", "content": "It's 18.5 °C.", "refusal": null, "tool_calls": []},
+    {"role": "user", "content": "thanks", "name": "op"}
+  ],
+  "tools": [{"type": "function", "function": {"name": "get_weather", "description": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}, "strict": true}}],
+  "tool_choice": "auto",
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "min_p": 0.0,
+  "max_completion_tokens": 8192,
+  "chat_template_kwargs": {"enable_thinking": true},
+  "seed": 42,
+  "logit_bias": {"50256": -100}
+}

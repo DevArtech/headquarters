@@ -1,6 +1,7 @@
-import { BRAIN_NAME, GarthBrainKind, PushLevel, type Settings } from "@hq/protocol";
+import { BRAIN_NAME, CarAutoplayMode, GarthBrainKind, PushLevel, type Settings } from "@hq/protocol";
 import { validHhmm } from "./push.js";
 import { CALL_LIMITS } from "./twilio.js";
+import { syncBcl, syncBclElide, syncBclFold } from "./bcl.js";
 import { setVoice, voiceConfig } from "./voice.js";
 import type { World } from "./world.js";
 
@@ -17,6 +18,11 @@ export type SettingsPatch = {
   pushEnabled?: boolean | null;
   pushLevels?: PushLevel[] | null;
   quietHours?: { start: string; end: string } | null;
+  bcl?: boolean | null;
+  bclElide?: boolean | null;
+  bclFold?: boolean | null;
+  bclShare?: boolean | null;
+  carAutoplay?: CarAutoplayMode | null;
 };
 
 /**
@@ -47,6 +53,14 @@ export async function updateSettings(world: World, patch: SettingsPatch): Promis
     if (!STARTUP.includes(v) && !world.channels.has(v)) throw new Error(`startupChannel must be "last", "general", "new" or a channel id`);
     next.startupChannel = v;
   }
+  // Jellyfin's Car Songs when the phone connects to Android Auto (car-autoplay.ts); applies at the next connection
+  if (patch.carAutoplay !== undefined) {
+    if (patch.carAutoplay === null) delete next.carAutoplay;
+    else {
+      if (!CarAutoplayMode.safeParse(patch.carAutoplay).success) throw new Error(`carAutoplay must be one of: ${CarAutoplayMode.options.join(", ")} (or null for the default, resume)`);
+      next.carAutoplay = patch.carAutoplay;
+    }
+  }
   if (patch.voiceOn !== undefined) next.voiceOn = !!patch.voiceOn;
   // phone notifications (push.ts)
   if (patch.pushEnabled !== undefined) patch.pushEnabled === null ? delete next.pushEnabled : (next.pushEnabled = !!patch.pushEnabled);
@@ -67,6 +81,26 @@ export async function updateSettings(world: World, patch: SettingsPatch): Promis
       next.quietHours = { start: start.trim().padStart(5, "0"), end: end.trim().padStart(5, "0") };
     }
   }
+  // billion-context-lite: brain processes started from now on go through it (or, off, direct again)
+  if (patch.bcl !== undefined) {
+    if (patch.bcl !== null && typeof patch.bcl !== "boolean") throw new Error("bcl must be true or false (or null for the default, off)");
+    patch.bcl ? (next.bcl = true) : delete next.bcl;
+  }
+  // bcl phase 2: stale tool output elided from Claude Code processes started from now on (or, off, no longer asked for)
+  if (patch.bclElide !== undefined) {
+    if (patch.bclElide !== null && typeof patch.bclElide !== "boolean") throw new Error("bclElide must be true or false (or null for the default, off)");
+    patch.bclElide ? (next.bclElide = true) : delete next.bclElide;
+  }
+  // bcl phase 3: old exchanges folded into summaries and old images elided, for the requests elision is on for
+  if (patch.bclFold !== undefined) {
+    if (patch.bclFold !== null && typeof patch.bclFold !== "boolean") throw new Error("bclFold must be true or false (or null for the default, off)");
+    patch.bclFold ? (next.bclFold = true) : delete next.bclFold;
+  }
+  // all brains share a channel's context (docs/brains.md): on unless set false, from the next brain switch and each brain process's next start
+  if (patch.bclShare !== undefined) {
+    if (patch.bclShare !== null && typeof patch.bclShare !== "boolean") throw new Error("bclShare must be true or false (or null for the default, on)");
+    patch.bclShare === false ? (next.bclShare = false) : delete next.bclShare;
+  }
   if (patch.voice !== undefined || patch.voiceSpeed !== undefined) {
     const now = await setVoice({
       voice: patch.voice === null ? process.env.GARTH_VOICE ?? "am_michael" : patch.voice ?? undefined,
@@ -82,6 +116,9 @@ export async function updateSettings(world: World, patch: SettingsPatch): Promis
   }
   world.settings = next;
   world.changed();
+  if (patch.bclElide !== undefined) syncBclElide(!!next.bclElide);
+  if (patch.bclFold !== undefined) syncBclFold(!!next.bclFold);
+  if (patch.bcl !== undefined) syncBcl(!!next.bcl);
   return next;
 }
 

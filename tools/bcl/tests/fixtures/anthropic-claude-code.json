@@ -1,0 +1,46 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 32000,
+  "system": [
+    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-cli; cch=8f3a1;"},
+    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}},
+    {"type": "text", "text": "You are G.A.R.T.H. — the operator's assistant.\n\nRules: \"be brief\".", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+  ],
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "text", "text": "<system-reminder>\nAs you answer...\n</system-reminder>"},
+      {"type": "text", "text": "what's in the image? café 😀"},
+      {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+    ]},
+    {"role": "assistant", "content": [
+      {"type": "thinking", "thinking": "The user wants a description. Let me look at the file too.", "signature": "EqQBCkgIBRABGAIiQL2k4u7c1Wf0+9yCq0v1QmLwH6ZbZx3m9r0W5u4dIhXwQ5e0YkKfvq3D1nqJ8oU1bRk0HjI4JcWm7w8Tq1i8VtsSDKq9xYz3vQ=="},
+      {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpPkNRj2YfWXGmKDxH4mPnZ5sQ7vB5URj2pYmb4d"},
+      {"type": "text", "text": "Let me read the file."},
+      {"type": "tool_use", "id": "toolu_01A09q90qw90lq917835lq9", "name": "Read", "input": {"file_path": "/home/x/a.ts", "limit": 2000, "offset": 0}, "caller": {"type": "direct"}}
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_01A09q90qw90lq917835lq9", "content": "     1\timport fs from \"node:fs\";\n     2\t", "is_error": false},
+      {"type": "tool_result", "tool_use_id": "toolu_02", "content": [{"type": "text", "text": "screenshot"}, {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]},
+      {"type": "text", "text": "and this pdf", "cache_control": {"type": "ephemeral"}},
+      {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}, "citations": {"enabled": true}}
+    ]},
+    {"role": "assistant", "content": [
+      {"type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": {"query": "rust hyper 1.0"}},
+      {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01", "content": [{"type": "web_search_result", "url": "https://hyper.rs", "title": "hyper", "encrypted_content": "Eo8B...", "page_age": null}]},
+      {"type": "text", "text": "Done.", "citations": [{"type": "web_search_result_location", "url": "https://hyper.rs", "title": "hyper", "encrypted_index": "Eo8", "cited_text": "fast"}]}
+    ]},
+    {"role": "user", "content": "thanks"}
+  ],
+  "tools": [
+    {"name": "Read", "description": "Reads a file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "limit": {"type": "number"}}, "required": ["file_path"], "additionalProperties": false, "$schema": "http://json-schema.org/draft-07/schema#"}},
+    {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
+    {"name": "mcp__hq__notify_user", "description": "Push", "input_schema": {"type": "object", "properties": {}}, "cache_control": {"type": "ephemeral"}, "defer_loading": true}
+  ],
+  "tool_choice": {"type": "auto", "disable_parallel_tool_use": false},
+  "metadata": {"user_id": "user_abc_account__session_123"},
+  "thinking": {"type": "enabled", "budget_tokens": 31999},
+  "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "stream": true
+}

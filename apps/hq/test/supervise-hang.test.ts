@@ -7,6 +7,9 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { Sandbox, isAlive, repoRoot, sleep, tempDir, waitFor, type Proc } from "./helpers.ts";
 
+// these are about what happens to turns waiting in the queue, so messages must wait there rather than steer the turn under way
+process.env.GARTH_STEER = "off";
+
 const dir = tempDir();
 const stops: Array<() => void> = [];
 const sandboxes: Sandbox[] = [];
@@ -308,7 +311,9 @@ const fs = require("node:fs");
 if (process.argv.includes("--version")) { console.log("0.0.0 (stub)"); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ started: process.pid }) + "\\n");
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request") return; // an interrupt: the fake has nothing to cancel
+  const text = msg.message.content;
   fs.appendFileSync(${JSON.stringify(s.turnsFile)}, JSON.stringify({ turn: text }) + "\\n");
   if (text.startsWith("HANG")) return;
   const say = (o) => console.log(JSON.stringify({ session_id: "stub-session", ...o }));
