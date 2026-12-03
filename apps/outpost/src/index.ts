@@ -9,8 +9,13 @@ import { HqToOutpost, Ops as OpSchemas, type OutpostToHq, type Outpost as Outpos
 import { adapters } from "./harness/index.js";
 import { Ops } from "./ops.js";
 import { codeHash, codeManifest, codeRoot } from "./code.js";
+import { startUsage } from "./usage/index.js";
+import { AgentLedger, sweepSurvivors } from "./survivors.js";
+import { ensureGuard } from "./pnpm-guard.js";
+import { isolationEnabled } from "./worktree.js";
 export { cleanEnv, which } from "./harness/proc.js";
 export { codeHash, codeManifest, isWatchedPath } from "./code.js";
+export { noteClaudeRateLimit, onClaudeReading } from "./usage/index.js";
 
 type AgentEventMsg = Extract<OutpostToHq, { type: "event" }>;
 /** Agent events kept while HQ is unreachable. */
@@ -54,6 +59,8 @@ export function startOutpost(opts: OutpostOptions) {
   let authBackoff = AUTH_BACKOFF_START;
   /** Whether hello has gone out on the current socket: until then agent events wait in the backlog. */
   let ready = false;
+  /** This outpost's agent processes, per its id: nothing else on the machine (and no test's temp $HOME) shares them. */
+  const agentsDir = path.join(os.homedir(), ".hq-outpost-agents", encodeURIComponent(id));
 
   // Agent events that couldn't be sent (no socket, or before hello), oldest first; flushed in order after the next
   // hello. Capped: past the cap the oldest events that aren't a result or error go, counted per task.
@@ -88,6 +95,15 @@ export function startOutpost(opts: OutpostOptions) {
       send({ type: "agents", agents });
       opts.onAgents?.(agents);
     },
+    ledger: new AgentLedger(agentsDir),
+  });
+  // an agent's output comes to this process and no other: going without it would leave an orphan (see survivors.ts)
+  const stopAgents = () => ops.stopAll();
+  process.on("exit", stopAgents);
+
+  // subscription usage: probed here, and only figures go to HQ. Only ever sent after hello; an older HQ ignores it.
+  const usage = startUsage((report) => {
+    if (ready) send({ type: "usage", ...report });
   });
 
   async function describe(): Promise<Omit<OutpostInfo, "status" | "lastSeen">> {
@@ -126,6 +142,7 @@ export function startOutpost(opts: OutpostOptions) {
       const flushed = backlog.splice(0);
       ready = true;
       for (const m of flushed) sendEvent(m);
+      usage.connected();
       log(`connected to ${opts.url}${flushed.length ? `; sent ${flushed.length} buffered event(s)` : ""}`);
     });
     sock.on("pong", () => {
@@ -202,10 +219,27 @@ export function startOutpost(opts: OutpostOptions) {
     pings.push(Date.now());
     ws.ping();
   }, 10_000);
-  connect();
+  // what an outpost killed outright left behind goes first, so no follow-up can start on a session a survivor still holds
+  if (isolationEnabled()) ensureGuard(); // the pnpm guard for task worktrees, written once per start (docs/isolation.md)
+  sweepSurvivors(agentsDir)
+    .then((found) => {
+      for (const { rec, outcome, why } of found) {
+        const line =
+          outcome === "stopped" ? `stopped a surviving agent process: pid ${rec.pid} (agent ${rec.agentId}${rec.taskId ? `, task ${rec.taskId}` : ""}), left by an outpost that died without stopping it`
+          : outcome === "left" ? `left pid ${rec.pid} alone (recorded for agent ${rec.agentId}): ${why}`
+          : undefined;
+        if (!line) continue;
+        console.log(`[outpost:${name}] ${line}`);
+        if (outcome === "stopped" && rec.taskId) sendEvent({ type: "event", taskId: rec.taskId, agentId: rec.agentId, event: { ts: Date.now(), type: "status", payload: line } });
+      }
+    })
+    .catch((e) => console.warn(`[outpost:${name}] could not check for surviving agent processes: ${(e as Error).message}`))
+    .finally(connect);
   return () => {
     stopped = true;
     clearInterval(hb);
+    usage.stop();
+    process.off("exit", stopAgents);
     ws?.close();
   };
 }
@@ -252,7 +286,11 @@ if (isMain) {
     lastBusy = busy;
   };
   startOutpost({ url, token, name: process.env.OUTPOST_NAME ?? (local ? `${os.hostname()} (HQ)` : undefined), embedded: local, idFile: process.env.OUTPOST_ID_FILE || undefined, onAgents });
+  // without these a signal ends the process with no "exit" event, and so without stopping its agents
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => process.exit(0));
   if (supervised) {
+    // our supervisor is gone (it never disconnects on purpose): a next one would start a second outpost beside this one, which HQ refuses
+    process.on("disconnect", () => process.exit(0));
     process.send!({ type: "ready" });
     onAgents([]);
   }

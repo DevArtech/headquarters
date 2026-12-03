@@ -1,5 +1,6 @@
 import type { HarnessAdapter, RunHandle } from "./types.js";
 import { lineProcess, version, which } from "./proc.js";
+import { noteClaudeRateLimit } from "../usage/index.js";
 
 /**
  * Claude Code adapter. Runs `claude -p` in stream-json mode and maps its NDJSON to task events.
@@ -14,10 +15,10 @@ export const claude: HarnessAdapter = {
     return { id: "claude", available: !!bin, version: bin ? await version("claude") : undefined, cloud: false };
   },
   run(opts, emit) {
-    return launch(["-p", opts.instruction], opts.cwd, opts.allowedTools, emit);
+    return launch([...modelArgs(opts.model, opts.advisor), "-p", opts.instruction], opts.cwd, opts.allowedTools, emit, opts.readOnly);
   },
   send(sessionId, text, opts, emit) {
-    return launch(["-p", "--resume", sessionId, text], opts.cwd, opts.allowedTools, emit);
+    return launch([...modelArgs(opts.model, opts.advisor), "-p", "--resume", sessionId, text], opts.cwd, opts.allowedTools, emit, opts.readOnly);
   },
   // TODO(M3): Claude Code web/cloud sessions. No stable CLI surface to enumerate them yet;
   // when there is, implement listCloud()/runCloud() here and set `cloud: true` in detect().
@@ -44,6 +45,37 @@ export const DEFAULT_ALLOWED_TOOLS = [
   "Bash(git show:*)",
 ];
 
+/**
+ * A reviewer's permissions: reading, searching, typecheck, tests and read-only git, and nothing that edits. The default
+ * permission mode (not acceptEdits) with no way to approve a prompt under -p means anything else is refused, and the
+ * edit tools are named as disallowed on top.
+ */
+export const READ_ONLY_TOOLS = [
+  "Read",
+  "Grep",
+  "Glob",
+  "Bash(pnpm typecheck:*)",
+  "Bash(pnpm -r typecheck:*)",
+  "Bash(pnpm test:*)",
+  "Bash(pnpm -r test:*)",
+  "Bash(node --import tsx --test:*)",
+  "Bash(tsc:*)",
+  "Bash(npx tsc:*)",
+  "Bash(git status:*)",
+  "Bash(git diff:*)",
+  "Bash(git log:*)",
+  "Bash(git show:*)",
+];
+export function readOnlyArgs(): string[] {
+  return ["--permission-mode", "default", "--allowedTools", ...READ_ONLY_TOOLS, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"];
+}
+
+/** `--model X` for a task that names one; an id that isn't a plain model name is dropped, never passed to the CLI. */
+export function modelArgs(model?: string, advisor?: string): string[] {
+  const ok = (m?: string) => !!m && /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/.test(m);
+  return [...(ok(model) ? ["--model", model!] : []), ...(ok(advisor) ? ["--advisor", advisor!] : [])];
+}
+
 /** Split a CLAUDE_ARGS string like a shell would for words and quotes: `--allowedTools "Bash(git diff:*)"` → 2 args. */
 function shellWords(s: string): string[] {
   const out: string[] = [];
@@ -64,7 +96,9 @@ function shellWords(s: string): string[] {
   return out;
 }
 
-function permissionArgs(taskTools: string[] | undefined): string[] {
+export function permissionArgs(taskTools: string[] | undefined, readOnly?: boolean): string[] {
+  // a reviewer is read-only whatever CLAUDE_ARGS (maybe bypassPermissions) or the task's extra tools say
+  if (readOnly) return readOnlyArgs();
   const extra = (taskTools ?? []).map((t) => t.trim()).filter(Boolean);
   const env = process.env.CLAUDE_ARGS;
   if (env !== undefined) return [...shellWords(env), ...(extra.length ? ["--allowedTools", ...extra] : [])];
@@ -89,14 +123,25 @@ function blockedLine(denials: unknown): string | undefined {
   return `Blocked: ${all.slice(0, MAX).join(", ")}${all.length > MAX ? `, and ${all.length - MAX} more` : ""}`;
 }
 
-/** How long a result may wait for its process to close: long enough for a test suite or a build in the background. */
+/**
+ * How long a held result waits through silence: no line from the process and no background command of its own still
+ * running. Any sign of work starts it again, so a task that is still working stays running (2026-11-07: a steering
+ * experiment was marked done at 30 minutes after its first result while it waited on an hour of real runs).
+ */
 const DEFAULT_RESULT_HOLD_MS = 30 * 60_000;
+/** However busy it looks, a held result finishes the task this long after it was first held. */
+const DEFAULT_RESULT_MAX_HOLD_MS = 8 * 60 * 60_000;
 /** An ordinary run exits right after its result: only a process still here after this is worth showing as finishing. */
 const FINISHING_NOTICE_MS = 1000;
 
 function resultHoldMs() {
   const ms = Number(process.env.CLAUDE_RESULT_HOLD_MS);
   return ms > 0 ? ms : DEFAULT_RESULT_HOLD_MS;
+}
+
+function resultMaxHoldMs() {
+  const ms = Number(process.env.CLAUDE_RESULT_MAX_HOLD_MS);
+  return ms > 0 ? ms : DEFAULT_RESULT_MAX_HOLD_MS;
 }
 
 const inMinutes = (ms: number) => (ms < 90_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`);
@@ -107,17 +152,19 @@ const oneLine = (v: unknown) => String(v ?? "command").replace(/\s+/g, " ").trim
  * still going. The process then stays alive, reports each one's end (system/task_notification, with its tool_use_id),
  * takes another turn about it (a new init, another result), and exits once they have all ended. So a result is held
  * until the process closes, and the latest one is what the task finishes with: the agent stays busy for as long as that
- * takes, up to CLAUDE_RESULT_HOLD_MS after the first result. HQ gets a copy as a "finishing" event, so a held result
- * outlives this outpost.
+ * takes. It gives up only after CLAUDE_RESULT_HOLD_MS of silence (no line, and no background command of its own still
+ * running), or CLAUDE_RESULT_MAX_HOLD_MS after the first result whatever it is doing. HQ gets a copy as a "finishing"
+ * event, so a held result outlives this outpost.
  */
-function launch(args: string[], cwd: string | undefined, taskTools: string[] | undefined, emit: Parameters<HarnessAdapter["run"]>[1]): RunHandle {
+function launch(args: string[], cwd: string | undefined, taskTools: string[] | undefined, emit: Parameters<HarnessAdapter["run"]>[1], readOnly?: boolean): RunHandle {
   // permission flags go last: --allowedTools is variadic and would otherwise swallow the prompt
-  const full = [...args, "--output-format", "stream-json", "--verbose", ...permissionArgs(taskTools)];
+  const full = [...args, "--output-format", "stream-json", "--verbose", ...permissionArgs(taskTools, readOnly)];
   let sessionId: string | undefined;
   let held: { kind: "result" | "error"; text: string } | undefined;
   let settled = false; // the one result or error of this run has gone out: anything later can't be a second finish
   let announced = false;
   let capTimer: NodeJS.Timeout | undefined;
+  let heldSince = 0;
   let noticeTimer: NodeJS.Timeout | undefined;
   const denials: unknown[] = [];
   let blockedSoFar: string | undefined;
@@ -137,13 +184,27 @@ function launch(args: string[], cwd: string | undefined, taskTools: string[] | u
       : undefined;
     emit({ type: held.kind, payload: [held.text, warning, unended].filter(Boolean).join("\n\n") });
   };
+  const left = "It was left running: a follow-up waits for it to close, and a restart of this outpost stops it.";
+  /** The hold's clock: silence for resultHoldMs ends it, unless a background command is still going; the maximum always does. */
+  const armCap = () => {
+    if (!held || settled) return;
+    clearTimeout(capTimer);
+    const quiet = resultHoldMs();
+    const max = resultMaxHoldMs();
+    const untilMax = heldSince + max - Date.now();
+    capTimer = setTimeout(() => {
+      if (Date.now() - heldSince >= max)
+        return finish(`Warning: the claude process was still running ${inMinutes(max)} after its first result, the most a task waits for it, so its work may not be finished. ${left}`);
+      if (background.size) return armCap(); // its own background command is still going: that is work, not silence
+      finish(`Warning: the claude process was still running but had shown no sign of work for ${inMinutes(quiet)} after its result, so its work may not be finished. ${left}`);
+    }, Math.max(0, Math.min(quiet, untilMax)));
+  };
   const hold = (next: NonNullable<typeof held>) => {
     held = next;
     if (announced) announce();
     else noticeTimer ??= setTimeout(announce, FINISHING_NOTICE_MS);
-    if (capTimer) return;
-    const cap = resultHoldMs();
-    capTimer = setTimeout(() => finish(`Warning: the claude process was still running ${inMinutes(cap)} after its first result, so its work may not be finished. It was left running.`), cap);
+    heldSince ||= Date.now();
+    armCap();
   };
 
   const { handle } = lineProcess(
@@ -157,7 +218,9 @@ function launch(args: string[], cwd: string | undefined, taskTools: string[] | u
       } catch {
         return;
       }
-      if (j.type === "system" && j.subtype === "init") {
+      if (held && !settled) armCap(); // a sign of work restarts the silence clock
+      if (j.type === "rate_limit_event") noteClaudeRateLimit(j); // figures for the usage display, and not a task event
+      else if (j.type === "system" && j.subtype === "init") {
         if (settled) return;
         sessionId = j.session_id as string;
         emit({ type: "status", payload: "running" });
@@ -208,7 +271,6 @@ function launch(args: string[], cwd: string | undefined, taskTools: string[] | u
   );
   return {
     get sessionId() { return sessionId; },
-    get holding() { return !!held && !settled; },
     ...handle,
   };
 }

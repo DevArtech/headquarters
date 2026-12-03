@@ -10,7 +10,7 @@
     "outpost": "./src/index.ts"
   },
   "scripts": {
-    "dev": "node ../../scripts/supervise.mjs --name outpost --entry src/index.ts --watch src,../../packages/protocol/src --root ../..",
+    "dev": "node ../../scripts/supervise.mjs --name outpost --entry src/index.ts --watch src,../../packages/protocol/src --root ../.. --local-typecheck 'pnpm --filter @hq/outpost typecheck' --local-boot-check",
     "start": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.json"

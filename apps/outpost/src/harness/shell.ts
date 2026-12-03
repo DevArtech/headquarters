@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { HarnessAdapter, RunHandle } from "./types.js";
+import { groupStopper } from "./proc.js";
 
 /** Plain shell "harness": the instruction is a command. Useful for scripts, builds, deploys. */
 export const shell: HarnessAdapter = {
@@ -16,7 +17,8 @@ export const shell: HarnessAdapter = {
 };
 
 function runCmd(cmd: string, cwd: string | undefined, emit: Parameters<HarnessAdapter["run"]>[1]): RunHandle {
-  const child = spawn(cmd, { shell: true, cwd, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(cmd, { shell: true, cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  child.on("error", () => {}); // e.g. a cwd that's gone: "close" follows with the failure, and this would otherwise crash the outpost
   emit({ type: "status", payload: "running" });
   let tail = "";
   const onData = (d: Buffer) => {
@@ -32,5 +34,5 @@ function runCmd(cmd: string, cwd: string | undefined, emit: Parameters<HarnessAd
       resolve();
     });
   });
-  return { cancel: () => child.kill("SIGTERM"), done };
+  return { pid: child.pid, cancel: groupStopper(child), done };
 }

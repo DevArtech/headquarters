@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import readline from "node:readline";
+import { guardEnv } from "../pnpm-guard.js";
 import type { RunHandle } from "./types.js";
 
 /**
@@ -12,7 +13,8 @@ import type { RunHandle } from "./types.js";
 export function cleanEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const hosted = !!env.CLAUDE_CODE_ENTRYPOINT || !!env.CLAUDE_CODE_SESSION_ID;
-  for (const k of Object.keys(env)) if (k.startsWith("CLAUDE_CODE_") || k === "CLAUDECODE") delete env[k];
+  // CLAUDE_CODE_OAUTH_TOKEN is the operator's long-lived login (`claude setup-token`, in HQ's .env): keep it
+  for (const k of Object.keys(env)) if ((k.startsWith("CLAUDE_CODE_") && k !== "CLAUDE_CODE_OAUTH_TOKEN") || k === "CLAUDECODE") delete env[k];
   if (hosted) delete env.ANTHROPIC_BASE_URL;
   return { ...env, ...extra };
 }
@@ -25,6 +27,30 @@ export function version(bin: string, args = ["--version"]): Promise<string | und
   return new Promise((resolve) => execFile(bin, args, { timeout: 5000, env: cleanEnv() }, (err, out) => resolve(err ? undefined : out.trim().split("\n")[0])));
 }
 
+/** How long a cancelled agent gets to stop on SIGTERM. */
+const STOP_MS = 10_000;
+
+/**
+ * A RunHandle's cancel for a child spawned with detached: true, so it leads its own group and what it started (background
+ * shells, subagents) goes with it. Only ever signals while the child hasn't closed: until then its pid can't be anyone else's.
+ */
+export function groupStopper(child: ChildProcess): () => void {
+  let closed = false;
+  child.once("close", () => (closed = true));
+  const signal = (sig: NodeJS.Signals) => {
+    if (closed || !child.pid) return;
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      /* the group has gone */
+    }
+  };
+  return () => {
+    signal("SIGTERM");
+    setTimeout(() => signal("SIGKILL"), STOP_MS).unref();
+  };
+}
+
 /** Spawn a process and hand each stdout line to `onLine`; builds a RunHandle. */
 export function lineProcess(
   bin: string,
@@ -33,7 +59,8 @@ export function lineProcess(
   onLine: (line: string) => void,
   onExit: (code: number | null, stderr: string) => void,
 ): { child: ChildProcess; handle: Omit<RunHandle, "sessionId"> } {
-  const child = spawn(bin, args, { cwd: opts.cwd, env: cleanEnv(opts.env), stdio: ["pipe", "pipe", "pipe"] });
+  // claude and codex: inside a task worktree, pnpm can't change dependencies (pnpm-guard.ts, docs/isolation.md)
+  const child = spawn(bin, args, { cwd: opts.cwd, env: cleanEnv({ ...guardEnv(opts.cwd), ...opts.env }), stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr += d.toString().slice(0, 4000)));
   const rl = readline.createInterface({ input: child.stdout! });
@@ -50,5 +77,5 @@ export function lineProcess(
       resolve();
     });
   });
-  return { child, handle: { cancel: () => child.kill("SIGTERM"), done } };
+  return { child, handle: { pid: child.pid, cancel: groupStopper(child), done } };
 }

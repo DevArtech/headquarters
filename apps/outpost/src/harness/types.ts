@@ -9,13 +9,20 @@ export interface RunOpts {
   cwd?: string;
   /** extra tools or permission rules to allow for this task, on top of the harness defaults (claude only) */
   allowedTools?: string[];
+  /** the model to run on (claude only); the CLI's default without it */
+  model?: string;
+  /** an advisor model the run can consult (claude only: `--advisor`) */
+  advisor?: string;
+  /** read and test only, never edit (claude only: a reviewer). Overrides CLAUDE_ARGS and the task's extra tools */
+  readOnly?: boolean;
 }
 
 export interface RunHandle {
   /** harness-native session id, if the harness has one (used to resume / send follow-ups) */
   sessionId?: string;
-  /** it has a result but its process is still alive (background work): a follow-up has to wait */
-  readonly holding?: boolean;
+  /** the OS process, leading its own process group; unset if it could not start */
+  pid?: number;
+  /** stop the process and whatever it started: SIGTERM to its group, then SIGKILL if it won't go */
   cancel(): void;
   /** resolves when the run has fully finished (after the result/error event) */
   done: Promise<void>;
