@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { cleanEnv } from "@hq/outpost";
-import { describe, terminate, type Sink } from "./garth-cc.js";
+import { bridgeSearch, describe, terminate, type Sink } from "./garth-cc.js";
 
 export interface CursorOptions {
   cwd: string; // the Headquarters repo: G.A.R.T.H. can read and modify it
@@ -103,7 +103,7 @@ export class CursorBrain {
       this.close(new Error(`Cursor worker exited (${code})${this.stderr ? ": " + this.stderr.trim().split("\n").slice(-3).join(" ") : ""}`));
     });
     const mcpServers = {
-      hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" } },
+      hq: { command: process.execPath, args: [this.opts.mcpBridge], env: { HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "", ...bridgeSearch() } },
     };
     this.ready = this.request("open", { agentId: this.agentId, model: this.opts.model ?? process.env.GARTH_CURSOR_MODEL ?? "default", cwd: this.opts.cwd, mcpServers }).then(
       (res: { agentId: string; resumed: boolean }) => {
@@ -163,6 +163,8 @@ export class CursorBrain {
       this.flush(t);
       const what = activity(j.tool, this.opts.cwd);
       if (what) t.sink.activity(what);
+    } else if (j.event === "compaction") {
+      t.sink.compaction?.(j.phase === "start" ? { phase: "start" } : { phase: "end", failed: !!j.failed });
     }
   }
 }

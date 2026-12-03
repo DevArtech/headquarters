@@ -223,6 +223,12 @@ export class Fleet {
           this.world.emit("agent.event", msg);
           break;
         }
+        case "usage": {
+          if (!outpostId) return;
+          if (this.world.usage.ingest(outpostId, msg)) this.world.changed();
+          else this.world.persist(); // a newer reading of the same figures: its age changes, and nothing on screen needs telling now
+          break;
+        }
       }
     });
 

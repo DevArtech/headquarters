@@ -10,7 +10,7 @@
  * Signs in with the key `Cursor.auth.login()` stored (~/.cursor/sdk/auth.json) or CURSOR_API_KEY.
  */
 import readline from "node:readline";
-import { Agent } from "@cursor/sdk";
+import { Agent, Cursor } from "@cursor/sdk";
 
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 
@@ -23,6 +23,8 @@ let lastAlive = 0;
 
 async function handle({ id, op, ...p }) {
   switch (op) {
+    case "models":
+      return send({ id, result: { models: await Cursor.models.list() } });
     case "open": {
       const options = { model: { id: p.model }, local: { cwd: p.cwd }, mcpServers: p.mcpServers };
       let resumed = false;
@@ -41,6 +43,9 @@ async function handle({ id, op, ...p }) {
           // nested Task (sub-agent) updates arrive as tool-call-delta and stay out of G.A.R.T.H.'s voice
           if (u.type === "text-delta") send({ event: "delta", text: u.text });
           else if (u.type === "tool-call-started") send({ event: "tool", tool: u.toolCall });
+          // the SDK summarising the conversation to fit its context: HQ says so, as replies pause meanwhile
+          else if (u.type === "summary-started") send({ event: "compaction", phase: "start" });
+          else if (u.type === "summary-completed") send({ event: "compaction", phase: "end", failed: !!u.failed });
           // tool results, thinking, sub-agents: not spoken, but they show the run is moving (HQ's stall watchdog)
           else if (Date.now() - lastAlive >= 1000) {
             lastAlive = Date.now();

@@ -1,0 +1,30 @@
+{
+  "note": "The models behind Expert search (src/experts/models.ts, docs/experts-plan.md section 3). Both run on the CPU through @huggingface/transformers, int8 ONNX. Each file is fetched at the pinned revision and checked against its sha256 (Hugging Face's LFS hash for the ONNX files, our own for the small JSON files) before it is used. Changing the embedding model rebuilds every search.db on the next index run.",
+  "embedding": {
+    "repo": "Xenova/bge-small-en-v1.5",
+    "revision": "ea104dacec62c0de699686887e3f920caeb4f3e3",
+    "dtype": "q8",
+    "dims": 384,
+    "pooling": "cls",
+    "queryPrefix": "Represent this sentence for searching relevant passages: ",
+    "files": {
+      "onnx/model_quantized.onnx": { "size": 34014426, "sha256": "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4" },
+      "config.json": { "size": 683, "sha256": "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350" },
+      "tokenizer.json": { "size": 711396, "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66" },
+      "tokenizer_config.json": { "size": 366, "sha256": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3" },
+      "special_tokens_map.json": { "size": 125, "sha256": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3" }
+    }
+  },
+  "reranker": {
+    "repo": "Xenova/bge-reranker-base",
+    "revision": "280bcc27a84e0b898c251e06fddb25171bd9b101",
+    "dtype": "q8",
+    "files": {
+      "onnx/model_quantized.onnx": { "size": 279301077, "sha256": "dd98f3e67837d23210a6b7550c08cced4f61845b940ac45be3565840a10f3244" },
+      "config.json": { "size": 782, "sha256": "b6575b9d5be20d6747417c8e20c5a0db1636356e0b6d422d7244c628423c4d4c" },
+      "tokenizer.json": { "size": 17098079, "sha256": "48564c5c7d3fa64d85d95e65414a542385f88b0f128fd8d4163fd7a57f2be05c" },
+      "tokenizer_config.json": { "size": 443, "sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b" },
+      "special_tokens_map.json": { "size": 279, "sha256": "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535" }
+    }
+  }
+}

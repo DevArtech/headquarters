@@ -1,0 +1,33 @@
+HQ-PATCH(session-all-checkpoints): Headquarters' own build of Strata 9f7d977d. Not from upstream; worth sending there.
+
+A session file (POST /slots/0?action=save) keeps only the deepest checkpoint: the end of the last user turn. A fresh
+chat with the same system prompt shares nothing past the system prompt, and the model's linear-attention state cannot
+be rewound, so after a restore the next request reuses 0 tokens and reads the whole prompt again (measured: 15.8K
+tokens, 11 s). With STRATA_SESSION_SAVE_ALL=1 the save keeps every checkpoint, including the root one at the end of
+the system prompt (--prompt-cache-root), so a restored file lets a new chat start from there.
+
+--- a/src/core/conversation_file.cpp
++++ b/src/core/conversation_file.cpp
+@@ -1150,6 +1150,22 @@
+                               std::vector<ConversationCheckpoint>& out, std::string& why) {
+     out.clear();
+     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
++    // HQ-PATCH(session-all-checkpoints): STRATA_SESSION_SAVE_ALL=1 keeps every checkpoint of the chain (pinned ones
++    // only, when any is pinned), not just the deepest. The deepest ends after the last user turn, which the next
++    // conversation never shares; the root checkpoint at the end of the system prompt is what a fresh chat with the
++    // same system prompt can resume from after a restore.
++    static const bool all = [] { const char* e = std::getenv("STRATA_SESSION_SAVE_ALL"); return e && *e == '1'; }();
++    if (all && deepest) {
++        bool any_pinned = false;
++        for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
++        uint64_t need = session_save_peak_bytes(deepest, live);
++        for (const auto& c : chain)
++            if ((!any_pinned || c.pinned) && &c != deepest) need = sat_add(need, sat_mul(2, c.bytes()));
++        if (admit && !admit(need, why)) return false;
++        for (const auto& c : chain)
++            if (!any_pinned || c.pinned) out.push_back(c);
++        return true;
++    }
+     if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
+     if (deepest) out.push_back(*deepest);
+     return true;

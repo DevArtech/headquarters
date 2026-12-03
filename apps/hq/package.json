@@ -6,17 +6,20 @@
   "scripts": {
     "dev": "node ../../scripts/supervise.mjs --name hq --entry src/index.ts --watch src,../outpost/src,../../packages/protocol/src --typecheck 'pnpm -r typecheck' --root ../.. --hang-watch --boot-check --checkpoint",
     "start": "tsx src/index.ts",
+    "local-model": "tsx src/local-model-cli.ts",
     "test": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "expert-index": "tsx src/experts/index-cli.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.3.0",
     "@cursor/sdk": "1.2.0",
-    "@hono/node-server": "^1.13.2",
+    "@hono/node-server": "^2.1.3",
     "@hq/outpost": "workspace:*",
     "@hq/protocol": "workspace:*",
-    "hono": "^4.6.5",
+    "@huggingface/transformers": "3.8.1",
+    "hono": "^4.13.16",
     "kokoro-js": "1.2.1",
     "sherpa-onnx-node": "1.13.8",
     "web-push": "^3.6.7",

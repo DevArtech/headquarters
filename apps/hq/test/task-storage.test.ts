@@ -369,6 +369,11 @@ test("a child of an archived parent still works: linking, retries, follow-ups, t
   assert.deepEqual(tasks.link("t_child", ["t_parent"]).parentIds, ["t_parent", "t_other"]);
   assert.deepEqual(tasks.link("t_child", [], ["t_parent"]).parentIds, ["t_other"]);
   assert.throws(() => tasks.link("t_child", ["t_parent"]), /no task t_parent/);
+  // and it can move a task to another cloud, leaving its links alone
+  assert.equal(tasks.link("t_child", [], [], undefined, " Moved ").topic, "Moved");
+  assert.deepEqual(tasks.link("t_child").parentIds, ["t_other"]);
+  assert.equal(tasks.link("t_child").topic, "Moved");
+  assert.throws(() => tasks.link("t_child", [], [], undefined, "  "), /can't be empty/);
 
   // dispatching with an archived parent named, and retry and follow-up detection walking past it
   const named = tasks.create({ title: "Another", instruction: "unrelated words entirely", outpostId: "op", harness: "shell", createdBy: "garth", parentIds: ["t_parent"], topic: "shared" });

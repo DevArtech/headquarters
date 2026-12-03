@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { speakName, type Settings } from "@hq/protocol";
+import { contactList, contactsView, operatorFirstName, type StoredContact } from "./contacts.js";
 import { inQuietHours } from "./push.js";
 import { readSecret, secretsDir, writeSecret } from "./secrets.js";
 import { trimSilence } from "./twilio-audio.js";
@@ -10,8 +11,9 @@ import type { World } from "./world.js";
 
 /**
  * G.A.R.T.H.'s own Twilio number, which can call the operator and speak one message (operator-approved 2026-11-01).
- * G.A.R.T.H. only: its tools are in garth-tools.ts under INTEGRATION_TOOLS. The destination is the one number in
- * twilio.json (written by scripts/twilio-setup.mjs): no tool takes a number and no environment variable sets one.
+ * G.A.R.T.H. only: its tools are in garth-tools.ts under INTEGRATION_TOOLS. Destinations are the caller list in twilio.json
+ * (written by scripts/twilio-setup.mjs): the operator's number, and the guests added with --caller. A tool names a caller by id,
+ * never a number, and no environment variable sets one.
  *
  * The credentials in twilio.json are read for each call and go nowhere but the Authorization header of a request to
  * Twilio. No message text or phone number is stored or logged here; the call ledger holds times, SIDs and statuses.
@@ -61,10 +63,36 @@ export interface Stored {
   apiKeySid?: string; // with one, authSecret is that key's secret; without, it's the Auth Token
   authSecret: string;
   authToken?: string; // the Auth Token, for checking Twilio's signatures only: an API key secret can't do that. Never sent anywhere
-  pin?: PinRecord;
+  pin?: PinRecord; // the operator's
   from: string;
-  to: string;
+  to: string; // the operator's number
+  /** Everyone else who may call or be called, with a profile of their own (scripts/twilio-setup.mjs --caller). Never the operator. */
+  callers?: StoredCaller[];
+  /** People the contact agent may ring (contacts.ts), apart from the callers: never a way in. scripts/twilio-setup.mjs --contact. */
+  contacts?: StoredContact[];
+  /** The operator's first name, which the contact agent introduces itself by (--operator-name). */
+  operatorName?: string;
 }
+export interface StoredCaller {
+  id: string;
+  name: string;
+  number: string;
+  pin?: PinRecord;
+  profile: "guest";
+}
+
+/** What a caller may do. "operator": everything, as before. "guest": the short list in guests.ts, enforced by the tool runner. */
+export type CallerProfile = "operator" | "guest";
+/** One entry of the caller list: the operator (from `to` and `pin`, as before the list), or one of `callers`. */
+export interface Caller {
+  id: string;
+  name: string;
+  number: string;
+  pin?: PinRecord;
+  profile: CallerProfile;
+}
+export const OPERATOR_CALLER = "operator";
+export const CALLER_ID = /^[a-z][a-z0-9-]{0,23}$/;
 interface LedgerEntry {
   id: string;
   at: number;
@@ -72,6 +100,12 @@ interface LedgerEntry {
   sid?: string;
   status?: string;
   duration?: number;
+}
+/** A contact the agent rings: from contacts.ts's list, never from a tool's input. */
+export interface ContactCallee {
+  id: string;
+  name: string;
+  number: string;
 }
 /** What started the turn, as far as a call cares: the same shape as garth-tools' TurnCause. */
 export interface CallCause {
@@ -107,6 +141,28 @@ export function config(): Config {
 }
 
 export const twilioConfigured = () => !bootCheck() && config().ok;
+
+/**
+ * The caller list: the operator first, then each well-formed entry of `callers`. An entry that's malformed, reuses a number already
+ * listed (the operator's included) or Twilio's own, or claims the operator's id or any profile but guest is left out, so it can't call
+ * or be called: a hand edit can't add a second operator.
+ */
+export function callerList(s: Stored): Caller[] {
+  const out: Caller[] = [{ id: OPERATOR_CALLER, name: "the operator", number: s.to, ...(s.pin ? { pin: s.pin } : {}), profile: "operator" }];
+  for (const c of Array.isArray(s.callers) ? s.callers : []) {
+    if (!c || typeof c !== "object" || typeof c.id !== "string" || !CALLER_ID.test(c.id) || c.id === OPERATOR_CALLER || c.profile !== "guest") continue;
+    if (typeof c.number !== "string" || !E164.test(c.number) || c.number === s.from || out.some((x) => x.number === c.number || x.id === c.id)) continue;
+    const name = typeof c.name === "string" && c.name.trim() ? c.name.replace(/\s+/g, " ").trim().slice(0, 40) : c.id;
+    out.push({ id: c.id, name, number: c.number, ...(c.pin && typeof c.pin === "object" ? { pin: c.pin } : {}), profile: "guest" });
+  }
+  return out;
+}
+
+/** A caller by id, from the file as it is now. Undefined when Twilio isn't configured or there's no such caller. */
+export function callerById(id: string): Caller | undefined {
+  const cfg = config();
+  return cfg.ok ? callerList(cfg.stored).find((c) => c.id === id) : undefined;
+}
 
 /** What Twilio's signatures are checked with: the Auth Token, never an API key secret, which Twilio doesn't sign with. */
 export const signingToken = (s: Stored): string | undefined => s.authToken || (s.apiKeySid ? undefined : s.authSecret);
@@ -492,23 +548,49 @@ export function eventRefusal(world: World, cause: CallCause): string | undefined
 }
 
 /**
- * call_operator. The number comes from twilio.json alone: nothing in `input` is used as an address.
+ * Whom a call goes to: the operator unless `caller` names someone on the list. Anyone else only from the operator's own turn or a
+ * schedule they set there (callOnFailure rings the operator alone), and a caller with no PIN yet is still callable, as an outbound
+ * call needs none. Exported for twilio-call.ts, which checks the same before it holds the line.
+ */
+export function resolveCallee(s: Stored, caller: unknown, cause: CallCause): Caller {
+  const id = caller === undefined || caller === null || caller === "" ? OPERATOR_CALLER : caller;
+  if (typeof id !== "string") throw new TwilioError("caller must be a caller's id, such as \"operator\".");
+  const list = callerList(s);
+  const found = list.find((c) => c.id === id);
+  if (!found) throw new TwilioError(`There's no caller "${id.slice(0, 40)}". I can call: ${list.map((c) => `${c.id} (${c.name})`).join(", ")}.`);
+  if (found.profile !== "operator" && (!cause.operator || cause.noCall)) throw new TwilioError(`Only the operator's own turn, or a schedule they set, can make me call ${found.name}.`);
+  return found;
+}
+
+/** A contact call's callee, from the contact list as it is now (contacts.ts): the same id with the same number, or no call. */
+function contactCallee(s: Stored, want: ContactCallee): ContactCallee {
+  const c = contactList(s).find((x) => x.id === want.id);
+  if (!c || c.number !== want.number) throw new TwilioError("That contact isn't on the contact list with that number any more, so I won't call.");
+  return { id: c.id, name: c.name, number: c.number };
+}
+
+/**
+ * call_operator. The number comes from twilio.json alone: nothing in `input` is used as an address, only a caller's id.
  * conversation: what twilio-call.ts adds for a live call, in place of the one-way TwiML (its URLs, detection, limits).
  * prepare: runs once the limits have passed, before Twilio is asked, as the one-way clip does. It must bound itself, and not throw.
  */
-export async function callOperator(world: World, input: { message?: unknown; urgency?: unknown }, cause: CallCause, conversation?: Record<string, string>, prepare?: (message: string) => Promise<void>) {
+export async function callOperator(world: World, input: { message?: unknown; urgency?: unknown; caller?: unknown }, cause: CallCause, conversation?: Record<string, string>, prepare?: (message: string) => Promise<void>, contact?: ContactCallee) {
   if (bootCheck()) throw new TwilioError("A throwaway Headquarters doesn't place calls.");
   const cfg = config();
   if (!cfg.ok) throw new TwilioError(`I can't call: Twilio is ${cfg.reason}. The operator can set it up by running pnpm twilio:setup in a terminal.`);
   // a schedule set during a task's event: its turn says "operator", but the operator didn't ask for this
   if (cause.scheduled && cause.noCall) throw new TwilioError("This schedule wasn't set in the operator's own turn, so it can't make me call.");
+  // a contact call (twilio-call.ts placeContactCall) has checked its contact against the list already; the operator's quiet hours
+  // are about ringing the operator, so the contact's own (contacts.ts) stand in for them
+  // either way from the stored list, read now: a contact by id and the number its draft was made for, never a number given here
+  const callee = contact ? contactCallee(cfg.stored, contact) : resolveCallee(cfg.stored, input.caller, cause);
   const message = typeof input.message === "string" ? input.message.replace(NOT_XML, "").replace(/\s+/g, " ").trim() : "";
   if (!message) throw new TwilioError("Say what the call should say: the message is empty.");
   if (message.length > MAX_MESSAGE) throw new TwilioError(`That's too long to speak on a call (${message.length} characters, at most ${MAX_MESSAGE}).`);
   if (input.urgency !== undefined && input.urgency !== "normal" && input.urgency !== "urgent") throw new TwilioError('urgency must be "normal" or "urgent".');
   // what a task's event says about urgency counts for nothing: it can't wake the operator up
   const urgency: LedgerEntry["urgency"] = cause.operator && input.urgency === "urgent" ? "urgent" : "normal";
-  if (urgency !== "urgent" && inQuietHours(world.settings.quietHours)) {
+  if (!contact && urgency !== "urgent" && inQuietHours(world.settings.quietHours)) {
     const q = world.settings.quietHours!;
     throw new TwilioError(`I won't ring now: it's within the operator's quiet hours (${q.start} to ${q.end}). Only an urgent call from the operator's own or a scheduled turn goes through.`);
   }
@@ -544,7 +626,7 @@ export async function callOperator(world: World, input: { message?: unknown; urg
       "POST",
       ".json",
       new URLSearchParams({
-        To: cfg.stored.to,
+        To: callee.number,
         From: cfg.stored.from,
         Timeout: String(RING_SECONDS),
         ...(conversation ?? { Twiml: clip ? playTwiml(`${base}${CALL_AUDIO_PATH}/${clip.token}`) : say, TimeLimit: String(TIME_LIMIT_SECONDS) }),
@@ -571,7 +653,8 @@ export async function callOperator(world: World, input: { message?: unknown; urg
     accepted: true,
     callSid: sid,
     status,
-    to: masked(cfg.stored.to),
+    to: masked(callee.number),
+    caller: callee.id,
     voice: voice === "kokoro" ? "G.A.R.T.H.'s Kokoro voice" : "Twilio's voice",
     ...(note ? { note } : {}),
     next: "Twilio has accepted the call. That doesn't mean it was answered: check with call_status in a minute or so.",
@@ -659,6 +742,11 @@ export function status(world: World) {
       pin: cfg.stored.pin ? "set" : "not set, so inbound calls are refused: run pnpm twilio:setup --pin",
       publicAddress: base ? "set" : "TWILIO_PUBLIC_BASE_URL isn't set, so no live call can start",
     },
+    // who may call in (each with their own PIN) and whom call_operator's caller can name. Numbers masked, PINs never shown
+    callers: callerList(cfg.stored).map((c) => ({ id: c.id, name: c.name, number: masked(c.number), profile: c.profile, pin: c.pin ? "set" : `not set, so their calls are refused: the operator runs pnpm twilio:setup --pin${c.id === OPERATOR_CALLER ? "" : ` --caller ${c.id}`}` })),
+    // whom contact_call_draft can name: people who agreed to AI calls. Only the operator adds them, with pnpm twilio:setup --contact
+    contacts: contactsView(cfg.stored),
+    contactAgent: operatorFirstName(cfg.stored) ? "ready" : "needs the operator's first name: ask them, and set it with contact_operator_name",
     ...common,
   };
 }

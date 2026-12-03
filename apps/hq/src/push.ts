@@ -177,7 +177,8 @@ export function pushWords(words: string, taskId?: string) {
 
 /** Task failures G.A.R.T.H. hears about don't always become a notification: push those too (unless one just went out for the task). */
 function onTaskFinished(task: Task) {
-  if (!world || task.status !== "failed" || !world.push.subscriptions.length) return;
+  if (!world || task.status !== "failed" || task.reviewOf || !world.push.subscriptions.length) return; // a reviewer's failure is told through the task it reviewed
+  if (task.usageLimit) return; // one notification per reset says it (usage-wakes.ts), not one push per task
   const last = pushedTask.get(task.id);
   if (last && Date.now() - last < TASK_DEDUP_MS) return;
   if (!shouldPush(world.settings, ["error"])) return;

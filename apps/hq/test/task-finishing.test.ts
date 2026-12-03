@@ -96,19 +96,21 @@ test("result then process exit: finishes with it, and an ordinary run shows no f
   assert.equal((await events(t.id, "finishing")).length, 0);
 });
 
-test("while a result is held the agent is busy and the task is finishing, not done; a follow-up has to wait", async () => {
+test("while a result is held the agent is busy and the task is finishing, not done; a follow-up waits for the process to close", async () => {
   const g = gate("busy");
   const t = await claudeTask("Hold", [INIT, result("first pass"), g.step]);
   await waitFinishing(t.id, "first pass");
   await assertHolding(t.id);
 
-  const r = await sb.api(`/api/tasks/${t.id}/send`, { json: { text: "another thing" } });
-  assert.equal(r.ok, false);
-  assert.match(await r.text(), /still finishing background work/);
+  const r = await sb.api(`/api/tasks/${t.id}/send`, { json: { text: JSON.stringify({ steps: [INIT, result("second pass")] }) } });
+  assert.equal(r.ok, true, await r.clone().text());
+  assert.deepEqual(await r.json(), { queued: true });
   await assertHolding(t.id);
 
   g.release();
-  await assertFinishedOnce(t.id, "Hold", (text) => assert.equal(text, "first pass"));
+  await assertFinishedOnce(t.id, "Hold", (text) => assert.equal(text, "second pass"));
+  assert.ok((await events(t.id, "text")).some((e) => String(e.payload).includes("first pass")), "the held result is kept as text");
+  await sleep(300);
   const agent = (await sb.state()).agents.find((a: { taskId: string }) => a.taskId === t.id);
   assert.notEqual(agent?.status, "running", "not busy once finished");
 });
@@ -226,7 +228,7 @@ test("at the cap: finishes with the held result and a warning, the process may l
   const t = await claudeTask("Cap", [INIT, result("so far"), g.step, INIT, result("much later")]);
   await waitFinishing(t.id, "so far");
   await assertFinishedOnce(t.id, "Cap", (text) => {
-    assert.match(text, /^so far\n\nWarning: the claude process was still running 3 seconds after its first result/);
+    assert.match(text, /^so far\n\nWarning: the claude process was still running but had shown no sign of work for 3 seconds after its result/);
   });
   const agent = (await sb.state()).agents.find((a: { taskId: string }) => a.taskId === t.id);
   assert.equal(agent?.status, "done", "past the cap the agent no longer holds up a restart");

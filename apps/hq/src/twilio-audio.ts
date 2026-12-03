@@ -316,14 +316,63 @@ export function speechSpans(samples: Float32Array, endMs = 700): Array<{ startMs
 
 // ── a spoken yes ──
 
-const YES = /^\W*(?:(?:ok|okay|alright|right)\W+)?(?:yes|yeah|yep|yup|correct|confirm(?:ed)?|send it|send that|go ahead|do it|place it|call them|please do)\b/i;
-const NOT_YES = /\?|\b(?:no|nope|not|don't|dont|never|wait|stop|cancel|hold on|change|but)\b/i;
+/** One word or phrase of consent, with an optional "please" or "thanks" after it. */
+const CONSENT = String.raw`(?:yes|yeah|yea|yep|yup|ya|sure|ok|okay|alright|all right|correct|confirm(?:ed)?|absolutely|definitely|affirmative|perfect|sounds good|that's (?:right|correct|fine|good)|that is (?:right|correct)|send it|send that|go ahead|go for it|do it|place it|call them|please do)(?:\W+(?:please(?:\W+do)?|thanks|thank you))?`;
+/** The answer opens with consent, after any "uh" or "um": a run of it, such as "okay, yes, send it". */
+const OPENING = new RegExp(String.raw`^\W*(?:(?:uh+|um+|erm?|ah+|oh|well)\W+)*(?:right\W+)?${CONSENT}(?:\W+${CONSENT})*\b`, "i");
+/** Straight after the consent, a question rather than an answer to one: "okay, what's ...", "yes, do you ...". */
+const ASKS = /^\W*(?:what|what's|whats|where|when|who|why|how|which|is|are|was|were|can|could|did|do|does|will|would|should|shall|so)\b/i;
+/** Near the consent (its next few words), anything that takes it back or hedges it: "yes, but", "yes, wait", "yes, don't". */
+const HEDGE = /\b(?:no|nope|nah|not|don't|dont|never|wait|stop|cancel|hold (?:on|off|up|it)|change|but|actually|instead|except|unless|however|maybe|though|although|hmm)\b/i;
+const NEAR_WORDS = 5;
+/**
+ * Anywhere after the consent, words that touch the draft itself, its text or its recipient, or that take the yes back. Kept wide on
+ * purpose: when in doubt G.A.R.T.H. asks again. Unrelated asks ("also remember ...", "and open the gate") don't match.
+ */
+const TOUCHES_DRAFT = /\b(?:add|adding|remove|removing|delete|change|changing|edit|fix|replace|reword|rephrase|rewrite|spell|spelled|spelling|say|saying|instead|someone else|somebody else|another person|wrong|typo|actually|cancel (?:it|that|this|the)|don't send|dont send|do not send|not yet|hold on|hold off|wait|never ?mind|the (?:message|text|draft|wording|words|recipient|number)|(?:that|this|my|your) (?:message|text|draft)|send (?:it|that|this) to|make it|tell (?:her|him|them)|let (?:her|him|them) know|ask (?:her|him|them))\b/i;
+/** A later sentence that opens with no: "Yes. No, hang on." */
+const LATER_NO = /(?:^|[.!;:]\s*)(?:no|nope|nah|don't|dont)\b/i;
 
 /**
- * Whether what was heard is plainly a yes to the question just read back. Speech recognition can get this wrong, so anything
- * less than a plain yes counts as no: "did you send it" isn't one, nor is "yes, but change the time". G.A.R.T.H. then asks again.
+ * Whether what was heard is a clear yes to the draft just read back. It must open with consent ("yes", "yeah", "sure", "go ahead",
+ * "okay" ...), and may go on to something unrelated: "Yes. Also remember ..." or "yes, and open the gate" still count. Speech
+ * recognition can get this wrong, so anything less clear counts as no: a question, a yes hedged or taken back near it ("yes, but",
+ * "yes, wait"), or the rest of the answer touching the draft, its text or its recipient ("yes, send it to Ben instead",
+ * "yes but remove the period"). G.A.R.T.H. then asks again.
  */
-export const spokenYes = (heard: string) => YES.test(heard) && !NOT_YES.test(heard);
+export function spokenYes(heard: string): boolean {
+  const said = heard.replace(/[‘’ʼ]/g, "'");
+  const open = OPENING.exec(said);
+  if (!open || said.includes("?")) return false;
+  const rest = said.slice(open[0].length);
+  // "yes, send it to Ben": the consent run ate "send it", and what follows names a recipient
+  if (ASKS.test(rest) || /^\W*(?:to|for)\b/i.test(rest)) return false;
+  const near = rest.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, NEAR_WORDS).join(" ");
+  if (HEDGE.test(near)) return false;
+  return !TOUCHES_DRAFT.test(rest) && !LATER_NO.test(rest);
+}
+
+/** A change to the draft's words. */
+const EDIT = /\b(?:remove|delete|drop|add|change|replace|swap|fix|reword|rephrase|rewrite|spell|capitali[sz]e|lowercase|uppercase|put|take (?:out|off)|leave out|get rid of|make it|say|end (?:it )?with|start (?:it )?with|without|instead of)\b/i;
+/** An explicit word to send the changed draft now, with no read-back in between. */
+const SEND_NOW = /\b(?:(?:and|then|just|go ahead and)\s+(?:then\s+|just\s+)?send (?:it|that|the (?:new|edited|changed|fixed) (?:one|message|text|version))\b(?!\s+to\b)|all in one go|in one go|no need to read it back|(?:without|no) reading it back|(?:don't|do not|dont) (?:need to )?read it back)/i;
+/** Anything that holds the send back. ("stop" isn't here: "remove the full stop and send it".) */
+const SEND_NOT_NOW = /\?|\b(?:(?:don't|do not|dont|never) send|not yet|wait|hold (?:on|off|up|it)|cancel|never ?mind)\b/i;
+/** A different recipient or way of sending: never part of a send-after-edit, whatever else is said. */
+const ELSEWHERE = /\b(?:send (?:it|that|this)(?: \w+)? to|text (?:it|that|this) to|someone else|somebody else|another person|different (?:person|number)|recipient|instead of (?:her|him|them)|(?:over|by|on|via) (?:signal|sms|text|whatsapp)|as a text|via)\b/i;
+
+/**
+ * Whether the operator's answer to a read-back changes the draft's words and, in the same breath, explicitly says to send
+ * the changed one without reading it back: "yes, but remove the period and then send it", "change 'home' to 'back' and send
+ * it", "fix that and just send it, no need to read it back". Both parts are needed; a change alone still takes a read-back
+ * and a fresh yes. A different recipient or channel never counts. The send itself is checked in code too (garth-tools.ts):
+ * one new draft, same recipient and channel, in this same turn.
+ */
+export function editThenSend(heard: string): boolean {
+  const said = heard.replace(/[‘’ʼ]/g, "'");
+  if (/^\W*(?:no|nope|nah|not)\b/i.test(said)) return false;
+  return EDIT.test(said) && SEND_NOW.test(said) && !SEND_NOT_NOW.test(said) && !ELSEWHERE.test(said);
+}
 
 // ── a reply, sentence by sentence ──
 

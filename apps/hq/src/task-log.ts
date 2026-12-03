@@ -20,8 +20,10 @@ const TAIL_CHUNK = 64 * 1024;
  * original has left the in-memory tail. Never sent to a UI.
  * held: the result its agent is holding until the process closes, so the task can still finish with it if that agent is
  * lost. heldSettled: it did finish that way, so the agent's real result, should one still come, isn't a second finish.
+ * lost: when it failed only for want of news of its agent, so it comes back if that agent turns out to be alive.
+ * outcome: while its work is landing (Task.landing), how its agent finished: the task finishes with it once landed.
  */
-export type StoredTask = Task & { terminals?: string[]; held?: HeldResult; heldSettled?: boolean };
+export type StoredTask = Task & { terminals?: string[]; held?: HeldResult; heldSettled?: boolean; lost?: number; outcome?: HeldResult };
 
 export interface HeldResult {
   kind: "result" | "error";

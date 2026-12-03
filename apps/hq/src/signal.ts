@@ -83,8 +83,19 @@ function startDaemon() {
   }
   // a daemon left behind by an HQ that died by signal (no "exit" event, so stopSignal never ran) would keep
   // receiving, and acknowledging, the account's messages alongside the new one: stop it first
+  const pattern = `signal-cli.*--config ${configDir()} -a .* daemon`;
   try {
-    execFileSync("pkill", ["-f", `signal-cli.*--config ${configDir()} -a .* daemon`], { stdio: "ignore" });
+    execFileSync("pkill", ["-f", pattern], { stdio: "ignore" });
+    // pkill only signals: wait (up to 5 s) until the old daemon lets go of the account lock, or the new one
+    // exits with code 2 and a restart cycle follows
+    for (let i = 0; i < 50; i++) {
+      try {
+        execFileSync("pgrep", ["-f", pattern], { stdio: "ignore" });
+      } catch {
+        break; // gone
+      }
+      execFileSync("sleep", ["0.1"]);
+    }
   } catch {
     /* none running */
   }

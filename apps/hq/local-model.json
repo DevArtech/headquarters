@@ -1,0 +1,255 @@
+{
+  "note": "What the Local brain serves. A \"remote\" entry is a server on another machine, run through its HQ outpost; the others run on this PC. `default` is used unless GARTH_LOCAL_MODEL names another entry. Each hash is the publisher's: Hugging Face's LFS sha256 at the pinned revision for the GGUFs, GitHub's asset digest for llama.cpp's archives, PyPI's sha256 for each wheel (checked at install), and a git commit for Strata and its llama.cpp. Model paths, host, port and API key are added by Headquarters. docs/local-brain.md.",
+  "default": "spark-qwen3.8-27b",
+  "configs": {
+    "spark-qwen3.6": {
+      "kind": "remote",
+      "id": "Qwen3.6-35B-A3B-NVFP4@1355db6+mtp3@vllm-0.32.0@dgx-spark",
+      "note": "The operator's choice (2026-11-09): the Local brain on the DGX Spark, set up and benchmarked by task t_7gnndq1i9nxm (~/llm-bench/REPORT.md there): vLLM 0.32 in Docker container local-brain, MTP x3, 116 tok/s median, 60/60 agent eval, Claude Code 5/5. It overthinks, hence the thinking cap. parity-step0-mtp is another vLLM on the same machine: never touched, and checked after every start and stop.",
+      "outpost": "op_346a14bdc1",
+      "machine": "the DGX Spark",
+      "baseUrl": "http://100.78.76.2:8300",
+      "modelName": "local-brain",
+      "contextTokens": 131072,
+      "maxOutputTokens": 16384,
+      "maxThinkingTokens": 8000,
+      "commands": {
+        "start": "~/llm-bench/serve-best.sh start",
+        "stop": "~/llm-bench/serve-best.sh stop",
+        "health": "~/llm-bench/serve-best.sh health",
+        "status": "~/llm-bench/serve-best.sh status",
+        "warm": "~/llm-bench/serve-best.sh warm"
+      },
+      "keyFile": "~/.config/local-brain/api-key",
+      "warmDir": "~/.local/state/local-brain",
+      "protectContainers": [
+        "parity-step0-mtp"
+      ],
+      "startTimeoutSec": 180,
+      "stopTimeoutSec": 90,
+      "systemPrompt": "append"
+    },
+    "strata-gyro-s": {
+      "kind": "strata",
+      "id": "Qwen3.8-Flash-Next-Gyro-S-TQ1_0+mtp-q2_0@strata-9f7d977d",
+      "note": "The PC's own Local brain until 2026-11-09, kept selectable: GARTH_LOCAL_MODEL=strata-gyro-s. The operator's choice (2026-11-06). Settings from hq-lab's tested ext4-fix run: resident RAM mode, MTP with 4-token speculation, int8 KV, 32k context, thinking off. A tuning round was still going in hq-lab when this was written: adopt its recommendation once REPORT.md has one.",
+      "engine": {
+        "repo": "https://github.com/Niko1221/Strata.git",
+        "commit": "9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e",
+        "ggml": {
+          "repo": "https://github.com/ggml-org/llama.cpp.git",
+          "commit": "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+        },
+        "cudaArch": "120",
+        "patches": [
+          {
+            "file": "cgroup-root.patch",
+            "sha256": "75ca9bc2cc1cbeef760dbeb4374279b623ee55455ec58059d584a2a53bbe5b1f"
+          },
+          {
+            "file": "session-all-checkpoints.patch",
+            "sha256": "45e7adf95f7892c0dc633dc42e94accc7928864bb65f7234fca76966a51608dc"
+          },
+          {
+            "file": "pin-register.patch",
+            "sha256": "f2156887685c2a1059e05c0e3890f3b394938a58322d4fbde25e2487da6db98f"
+          }
+        ],
+        "pip": "25.3",
+        "wheels": [
+          "cmake==4.4.3",
+          "ninja==1.13.2",
+          "nvidia-cuda-nvcc==13.0.88",
+          "nvidia-cuda-crt==13.0.88",
+          "nvidia-nvvm==13.0.88",
+          "nvidia-cuda-runtime==13.0.96",
+          "nvidia-cuda-cccl==13.3.5.0.6",
+          "nvidia-cublas==13.1.1.3",
+          "nvidia-nvjitlink==13.5.37"
+        ]
+      },
+      "model": {
+        "repo": "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF",
+        "revision": "1ada08422e404aca51ab9df665f089f34c419c6b",
+        "path": "Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf",
+        "sha256": "c6ea1b08ca312f99095b27588ba35976b53f948268e7f91e7761926aa01d9c87",
+        "size": 58487015808
+      },
+      "mtp": {
+        "repo": "Qwen/Qwen3.8-Flash-Next",
+        "revision": "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+        "experts": "q2_0"
+      },
+      "args": [
+        "--expert-cache",
+        "auto",
+        "--prefill",
+        "auto",
+        "--spec",
+        "4",
+        "--spec-min-p",
+        "0.5",
+        "--max-context",
+        "65536",
+        "--kv",
+        "int8",
+        "--resident-experts"
+      ],
+      "server": {
+        "modelName": "qwen3.8-flash-next-gyro-gyro-s",
+        "reasoningEffort": "none",
+        "sampling": {
+          "min_p": 0.05,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "top_k": 20
+        }
+      },
+      "controlVector": {
+        "file": "no-announce-stop-v1.gguf",
+        "sha256": "2a2649d1f8a56506d9394a7ee96955ffbdfc0ed391071ee5b79c92dcc7c78902",
+        "scale": 0.2,
+        "layers": [
+          42,
+          46
+        ],
+        "mode": "add"
+      },
+      "env": {
+        "STRATA_SESSION_SAVE_ALL": "1",
+        "STRATA_PIN_METHOD": "register"
+      },
+      "systemPrompt": "append",
+      "vramMb": 14500,
+      "ramMb": 25600,
+      "startTimeoutSec": 600
+    },
+    "gemma-4-26b": {
+      "kind": "llama",
+      "id": "gemma-4-26B-A4B-it-UD-Q3_K_M+mtp@b12121",
+      "note": "The earlier Local brain, kept as an alternative: GARTH_LOCAL_MODEL=gemma-4-26b.",
+      "engine": {
+        "release": "b12121",
+        "commit": "e56f006ed6b416ae8b7ccb5243b204743f09df1e",
+        "archives": [
+          {
+            "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12121/llama-b12121-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "sha256": "628ad6714bd6a0d5b61315e36023c3ab3f1f212d3af7f9f4889e5140d4e727d8",
+            "size": 187343147
+          },
+          {
+            "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12121/cudart-llama-b12121-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "sha256": "bdcee8540810018ea22757d49a366edcc5dd18d1e7eaa0e09ff3a80d82058bf0",
+            "size": 594373635
+          }
+        ]
+      },
+      "model": {
+        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+        "path": "gemma-4-26B-A4B-it-UD-Q3_K_M.gguf",
+        "sha256": "811882f6df81c8ea204a5d382f196d6bd601245091786912d4c70df41cdfa052",
+        "size": 12728497888
+      },
+      "draft": {
+        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+        "path": "mtp-gemma-4-26B-A4B-it.gguf",
+        "sha256": "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b",
+        "size": 461766816
+      },
+      "args": [
+        "-ngl",
+        "999",
+        "-c",
+        "98304",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-np",
+        "1",
+        "-fa",
+        "on",
+        "-b",
+        "512",
+        "-ub",
+        "512",
+        "-t",
+        "8",
+        "--reasoning-format",
+        "deepseek",
+        "--reasoning",
+        "off",
+        "--load-mode",
+        "none",
+        "--fit",
+        "off",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-ngl",
+        "999",
+        "--spec-draft-n-max",
+        "2"
+      ],
+      "env": {},
+      "systemPrompt": "append",
+      "vramMb": 14500
+    },
+    "spark-inkling-2-mini": {
+      "kind": "remote",
+      "id": "Inkling-2-Mini@ed40e7d+dspark7@vllm-0.1.dev25855@dgx-spark",
+      "note": "The operator's choice (2026-11-21): Inkling 2 Mini (Thinking Machines, 26.4B looped MoE) on the DGX Spark, set up by task t_dprjeprde5qf (~/llm-bench/INKLING.md there): the model's own vLLM dev image in container inkling-2-mini, DSpark speculation x7, 70 tok/s median, cold first token 9.5 s at 26k. Replay eval on the PC (t_8psckgnhwvlu): 8% wrong or unsafe against Qwen3.6's 27%; it can loop without answering on long agent tasks (46/60). spark-qwen3.6 stays selectable.",
+      "outpost": "op_346a14bdc1",
+      "machine": "the DGX Spark",
+      "baseUrl": "http://100.78.76.2:8301",
+      "modelName": "inkling-2-mini",
+      "contextTokens": 262144,
+      "maxOutputTokens": 16384,
+      "maxThinkingTokens": 8000,
+      "commands": {
+        "start": "~/llm-bench/serve-inkling.sh start",
+        "stop": "~/llm-bench/serve-inkling.sh stop",
+        "health": "~/llm-bench/serve-inkling.sh health",
+        "status": "~/llm-bench/serve-inkling.sh status",
+        "warm": "~/llm-bench/serve-inkling.sh warm"
+      },
+      "keyFile": "~/llm-bench/.secrets/inkling-api-key",
+      "warmDir": "~/llm-bench/state/inkling",
+      "protectContainers": [
+        "parity-step0-mtp"
+      ],
+      "startTimeoutSec": 360,
+      "stopTimeoutSec": 90,
+      "systemPrompt": "append"
+    },
+    "spark-qwen3.8-27b": {
+      "kind": "remote",
+      "id": "Qwen3.8-27B-NVFP4-BF16-LMHead+dspine-b16@sglang-0.5.22@dgx-spark",
+      "note": "The operator's choice (2026-11-29): normal Qwen3.8-27B on the DGX Spark, the 2026-11-26 bake-off winner: SGLang 0.5.22 + RadixArk NVFP4 target + tencent DSpine b16 drafter, 32 tok/s median on 20 agent-shaped requests, cold first token ~13.7 s at 26K, warm 0.26 s; toolcheck 18/18, reasoning 10/10, agent 60/60 (~/llm-bench/QWEN38.md on the Spark). Started through ~/llm-bench/serve-qwen38-brain.sh, which binds the Tailscale address on :8331. spark-inkling-2-mini and spark-qwen3.6 stay selectable.",
+      "outpost": "op_346a14bdc1",
+      "machine": "the DGX Spark",
+      "baseUrl": "http://100.78.76.2:8331",
+      "modelName": "qwen3.8-27b",
+      "contextTokens": 131072,
+      "maxOutputTokens": 16384,
+      "maxThinkingTokens": 8000,
+      "reasoningEfforts": ["xhigh", "medium", "low"],
+      "commands": {
+        "start": "~/llm-bench/serve-qwen38-brain.sh start",
+        "stop": "~/llm-bench/serve-qwen38-brain.sh stop",
+        "health": "~/llm-bench/serve-qwen38-brain.sh health",
+        "status": "~/llm-bench/serve-qwen38-brain.sh status",
+        "warm": "~/llm-bench/serve-qwen38-brain.sh warm"
+      },
+      "keyFile": "~/llm-bench/.secrets/qwen38-api-key",
+      "warmDir": "~/llm-bench/state/qwen38",
+      "protectContainers": [
+        "parity-step0-mtp"
+      ],
+      "startTimeoutSec": 420,
+      "stopTimeoutSec": 90,
+      "systemPrompt": "append"
+    }
+  }
+}

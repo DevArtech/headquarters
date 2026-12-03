@@ -1,0 +1,115 @@
+HQ-PATCH(pin-register): Headquarters' own build of Strata 9f7d977d. Not from upstream; worth offering there as opt-in.
+
+Under WSL 2 a start of the resident RAM mode spent 11-23 s in one cudaHostAlloc(Mapped|Portable) of the 22.8 GiB
+cache complement (Qwen3.8 Flash Next Gyro-S, RTX 5060 Ti, 47 GB VM). The time is the driver bringing the pages in
+one at a time (0.3-0.8 s/GiB, the same rate as a single thread faulting fresh pages under WSL), not the pinning:
+registering pages that are already there costs ~0.03 s/GiB.
+
+STRATA_PIN_METHOD=register takes the complement as ordinary 2 MiB-aligned memory in 4 KiB pages, faults its pages
+in on 8 threads (each let onto every core: the host thread is pinned to one core by --host-core, and threads it
+starts inherit that, which had the 8 threads run one at a time, 16-18 s), and page-locks it with ONE
+cudaHostRegister(Mapped|Portable): the same zero-copy arena, freed by the path the paced registration already uses
+(cudaHostUnregister + free). One registration on purpose: a cudaMemcpyAsync spanning two registrations is refused
+(invalid argument), and registrations made from several threads get device aliases that are not always
+contiguous. Any failure falls back to cudaHostAlloc. Unset, the code path is the original one.
+
+Measured (docs/local-boot.md): time before the copy 14-15 s -> 3-5 s; server ready 34.0 s -> 22.7 s (means of 3
+back-to-back starts each); same tokens with a fixed --pcie-frac; decode speed in the same per-start band.
+STRATA_PIN_PAGES=thp asks for 2 MiB pages instead (~1-2 s faster), but 9 of 10 such starts decoded at 51-57 tok/s,
+against 6 of 16 for cudaHostAlloc, so it is not the default.
+
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -3741,6 +3741,7 @@
+     const uint8_t* device = nullptr;
+     bool pinned_ok = false;
+     bool paced = false;         ///< #1250: the pages are taken in steps and page-locked afterwards
++    bool registered_whole = false;   ///< HQ-PATCH(pin-register): the whole arena registered in one call
+     uint64_t locked = 0;
+     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
+     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
+@@ -3843,7 +3844,75 @@
+                                  "nothing placed\n");
+         }
+ #endif
++#if defined(__linux__)
++        // HQ-PATCH(pin-register): STRATA_PIN_METHOD=register takes the complement as ordinary memory, faults its pages
++        // in on 8 threads, and page-locks it with ONE cudaHostRegister (mapped, portable): the same zero-copy arena as
++        // cudaHostAlloc.  Under WSL 2 cudaHostAlloc brings the pages in one at a time: 11-23 s for a 22.8 GiB
++        // complement; faulted on 8 threads and registered, 3-5 s.  One registration: a copy that spans
++        // two registrations is refused (invalid argument), and their device aliases need not be contiguous.  Any
++        // failure falls back to cudaHostAlloc.  Measurements: Headquarters' docs/local-boot.md.
+         if (pin && !paced) {
++            static const bool use_register = [] {
++                const char* v = std::getenv("STRATA_PIN_METHOD");
++                return v != nullptr && std::strcmp(v, "register") == 0;
++            }();
++            if (use_register) {
++                const auto r0 = std::chrono::steady_clock::now();
++                constexpr uint64_t kHuge = 2ull << 20;
++                const uint64_t len = (bytes + kHuge - 1) / kHuge * kHuge;
++                void* mem = nullptr;
++                if (posix_memalign(&mem, (size_t) kHuge, (size_t) len) == 0 && mem != nullptr) {
++                    // 4 KiB pages: 2 MiB pages (STRATA_PIN_PAGES=thp) started 1-2 s sooner, but 9 of 10 such starts
++                    // measured a slow CPU pool (167-247 us per missed expert), took a PCIe share of 0.85-0.90 and
++                    // decoded at 51-57 tok/s; cudaHostAlloc did that in 6 of 16 starts, 4 KiB pages in 6 of 10
++                    static const bool want_thp = [] {
++                        const char* v = std::getenv("STRATA_PIN_PAGES");
++                        return v != nullptr && std::strcmp(v, "thp") == 0;
++                    }();
++                    const bool thp = want_thp && madvise(mem, (size_t) len, MADV_HUGEPAGE) == 0;
++                    if (!want_thp) (void) madvise(mem, (size_t) len, MADV_NOHUGEPAGE);
++                    const unsigned nt = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
++                    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++                    std::vector<std::thread> touch;
++                    for (unsigned t = 0; t < nt; ++t)
++                        touch.emplace_back([=] {
++                            // the host thread is pinned to one core (--host-core) and its threads inherit that: let
++                            // these fault on every core, or the 8 threads run one at a time (measured 16-18 s, not ~2 s)
++                            cpu_set_t all;
++                            CPU_ZERO(&all);
++                            for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET((int) c, &all);
++                            (void) sched_setaffinity(0, sizeof all, &all);   // this thread only
++                            const uint64_t a = len / 4096 * t / nt, b = len / 4096 * (t + 1) / nt;
++                            for (uint64_t i = a; i < b; ++i) ((volatile uint8_t*) mem)[i * 4096] = 0;
++                        });
++                    for (auto& t : touch) t.join();
++                    const auto r1 = std::chrono::steady_clock::now();
++                    void* alias = nullptr;
++                    if (cudaHostRegister(mem, (size_t) len, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
++                        if (cudaHostGetDevicePointer(&alias, mem, 0) == cudaSuccess && alias != nullptr) {
++                            arena = mem;
++                            device = (const uint8_t*) alias;
++                            partial_pin = bytes;      // the whole arena: complement_registered_, not partial (below)
++                            registered_whole = true;
++                            note = "page-locked and mapped (registered" + std::string(thp ? ", 2 MiB pages" : "") + ")";
++                            std::fprintf(stderr, "FileExpertSource: STRATA_PIN_METHOD=register: pages in %.1f s (%u threads%s), "
++                                                 "registered in %.1f s\n",
++                                         std::chrono::duration<double>(r1 - r0).count(), nt, thp ? ", MADV_HUGEPAGE" : "",
++                                         std::chrono::duration<double>(std::chrono::steady_clock::now() - r1).count());
++                        } else {
++                            (void) cudaGetLastError();
++                            (void) cudaHostUnregister(mem);
++                        }
++                    } else (void) cudaGetLastError();
++                    if (arena == nullptr) {
++                        std::fprintf(stderr, "FileExpertSource: STRATA_PIN_METHOD=register failed; cudaHostAlloc instead\n");
++                        std::free(mem);
++                    }
++                }
++            }
++        }
++#endif
++        if (pin && !paced && arena == nullptr) {
+             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
+                                                          cudaHostAllocMapped | cudaHostAllocPortable);
+             if (allocated == cudaSuccess) {
+@@ -4183,7 +4252,7 @@
+     complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
+     complement_registered_ = !pinned_ok && partial_pin > 0;
+     // a paced registration that covers the whole arena is as good as a cudaHostAlloc'd one
+-    complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
++    complement_partial_ = complement_registered_ && !((paced || registered_whole) && partial_pin >= bytes);
+     complement_locked_ = locked;
+     complement_lock_off_ = lock_off;
+     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region

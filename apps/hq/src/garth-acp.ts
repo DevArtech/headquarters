@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { cleanEnv } from "@hq/outpost";
-import { describe, terminate, type Sink } from "./garth-cc.js";
+import { bridgeSearch, describe, terminate, type Sink } from "./garth-cc.js";
 
 /** How to launch one ACP agent. */
 export interface AcpAgent {
@@ -104,7 +104,7 @@ export class AcpBrain {
           name: "hq",
           command: process.execPath,
           args: [this.opts.mcpBridge],
-          env: Object.entries({ HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "" }).map(([name, value]) => ({ name, value })),
+          env: Object.entries({ HQ_API: this.opts.hqApi, HQ_TOKEN: this.opts.hqToken, HQ_CHANNEL: this.opts.channelId ?? "", HQ_GARTH_KEY_FILE: this.opts.garthKeyFile ?? "", ...bridgeSearch() }).map(([name, value]) => ({ name, value })),
         },
       ],
       ...(caps._meta?.antigravity?.systemPrompt?.append ? { _meta: { antigravity: { systemPrompt: { append: this.opts.systemPrompt } } } } : {}),
@@ -278,7 +278,8 @@ export function antigravityAgent(): AcpAgent | null {
     PYTHONUNBUFFERED: "1",
     ELECTRON_RUN_AS_NODE: "1",
   };
-  return { label: "Antigravity", command: bin, args: [], env, tmpRoot };
+  // the ACP Registry lists "--uid=" for the Linux build: without it the server tries to switch to the group "nobody" and dies at start
+  return { label: "Antigravity", command: bin, args: process.platform === "linux" ? ["--uid="] : [], env, tmpRoot };
 }
 
 /** At boot, before any agent runs: drop temp dirs left by agents that died with a previous Headquarters. */

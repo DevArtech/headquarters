@@ -188,6 +188,47 @@ export async function status() {
   };
 }
 
+/** What's playing, for karaoke mode (karaoke.ts): read only. Null when nothing is, or it isn't a track (a podcast). */
+export interface PlayerState {
+  trackId: string;
+  name: string;
+  artists: string[];
+  album?: string;
+  durationMs: number;
+  progressMs: number;
+  playing: boolean;
+  /** HQ's clock when the answer arrived, less half the request's time: when progressMs was true. Spotify's own timestamp is when the state last changed, not this. */
+  at: number;
+  /** Which player it came from (karaoke follows either); Spotify when unset. */
+  source?: "spotify" | "jellyfin" | "phone";
+  /** How soon to read it again while it plays, when not karaoke's usual POLL_MS. */
+  pollMs?: number;
+}
+
+/**
+ * When a reading taken during a request was true, by HQ's clock: its midpoint, sent plus half the round trip, so the
+ * request's latency (each way about half of it) counts neither for nor against the anchor.
+ */
+export const requestMidpoint = (sentMs: number, receivedMs: number) => Math.round(sentMs + Math.max(0, receivedMs - sentMs) / 2);
+
+export async function playerState(): Promise<PlayerState | null> {
+  const sent = Date.now();
+  const s = await api<{ is_playing: boolean; progress_ms?: number | null; currently_playing_type?: string; item?: { id?: string | null; uri: string; name: string; type: string; duration_ms?: number; artists?: Array<{ name: string }>; album?: { name: string } } | null }>("GET", "/me/player");
+  const at = requestMidpoint(sent, Date.now());
+  const i = s?.item;
+  if (!s || !i || i.type !== "track") return null;
+  return {
+    trackId: i.id ?? i.uri,
+    name: i.name,
+    artists: (i.artists ?? []).map((a) => a.name),
+    ...(i.album?.name ? { album: i.album.name } : {}),
+    durationMs: i.duration_ms ?? 0,
+    progressMs: s.progress_ms ?? 0,
+    playing: s.is_playing,
+    at,
+  };
+}
+
 export async function devices() {
   const d = await api<{ devices: Device[] }>("GET", "/me/player/devices");
   const list = d?.devices ?? [];
@@ -331,4 +372,31 @@ export async function queue(opts: { query?: string; uri?: string }) {
   if (!/^spotify:(track|episode):/.test(uri)) throw new SpotifyError("Only tracks and episodes can be queued; use spotify_play for albums, artists and playlists.");
   await api("POST", `/me/player/queue?uri=${encodeURIComponent(uri)}`);
   return { queued: label, uri };
+}
+
+/** The tracks of one of the operator's playlists (by uri or link; default: his "Car Songs"), read in pages of 100, at most 600. */
+export const CAR_SONGS_URI = "spotify:playlist:5mG4ytgH0XuYZeFmW5zupA";
+export async function playlistTracks(opts: { uri?: string } = {}) {
+  const uri = opts.uri?.trim() ? toUri(opts.uri) : CAR_SONGS_URI;
+  const m = /^spotify:playlist:([A-Za-z0-9]+)$/.exec(uri);
+  if (!m) throw new SpotifyError("That isn't a playlist; give a playlist uri or link.");
+  const id = m[1];
+  const head = await api<{ name?: string; owner?: { display_name?: string } }>("GET", `/playlists/${id}?fields=name,owner(display_name)`);
+  const tracks: string[] = [];
+  let total = 0;
+  for (let offset = 0; offset < 600; offset += 100) {
+    type T = { name?: string; artists?: Array<{ name?: string }>; album?: { name?: string } } | null;
+    // /items is the current endpoint (Spotify moved it from /tracks); its entries carry the track as `item` (older ones as `track`)
+    const page = await api<{ total?: number; items?: Array<{ item?: T; track?: T }> }>(
+      "GET",
+      `/playlists/${id}/items?limit=100&offset=${offset}`,
+    );
+    total = page?.total ?? total;
+    for (const it of page?.items ?? []) {
+      const t = it.item ?? it.track;
+      if (t?.name) tracks.push(`${t.name} - ${(t.artists ?? []).map((a) => a.name).filter(Boolean).join(", ")}${t.album?.name ? ` [album: ${t.album.name}]` : ""}`);
+    }
+    if (!page?.items?.length || offset + 100 >= total) break;
+  }
+  return { playlist: head?.name ?? "(unnamed)", owner: head?.owner?.display_name ?? null, total, shown: tracks.length, tracks };
 }

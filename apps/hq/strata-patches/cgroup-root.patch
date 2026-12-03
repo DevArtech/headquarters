@@ -1,0 +1,37 @@
+HQ-PATCH(cgroup-root): Headquarters' own build of Strata 9f7d977d. Not from upstream; worth sending there.
+
+host_available_memory() refuses the resident RAM mode on WSL. WSL puts every process in the cgroup v2 root, so
+/proc/self/cgroup says "0::/". root / "" is "/sys/fs/cgroup/", with a trailing slash, so `path == root` never
+matches, and WSL's hybrid layout has neither memory.max nor cgroup.controllers in /sys/fs/cgroup, so the root
+exemption could not have matched anyway. The check fails and the mode is refused.
+
+The fix: "0::/" is the v2 root, which has no limit of its own, so only MemAvailable (and a cgroup v1 memory limit,
+if there is one) applies. Other paths are normalised so they never end in a slash.
+
+With systemd on in WSL, a process sits in a real group ("0::/system.slice/x.service"), but in the hybrid layout the
+v2 tree is mounted at /sys/fs/cgroup/unified and has no memory controller; /sys/fs/cgroup/<group> doesn't exist,
+so the check failed again. A v2 group that isn't visible under the root is now skipped, as the v1 branch already
+does for invisible groups, and the v1 memory controller's limit applies.
+
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -440,8 +440,18 @@
+                 if (c == "memory") v1_path = line.substr(c2 + 1);
+             continue;
+         }
++        // HQ-PATCH(cgroup-root): "0::/" is the cgroup v2 root, which has no memory limit of its own: MemAvailable
++        // alone applies (and a v1 memory limit below, if any). WSL without systemd puts every process there, and its
++        // hybrid layout has neither memory.max nor cgroup.controllers in /sys/fs/cgroup, so the root exemption never matched.
++        if (line == "0::/") continue;
+         auto path = (root / line.substr(4)).lexically_normal();
+-        if (path.string().rfind(root.string(), 0) != 0 || !std::filesystem::is_directory(path)) return false;
++        // HQ-PATCH(cgroup-root): no trailing slash, so that `path == root` below can match
++        if (path.filename().empty() && path.has_parent_path()) path = path.parent_path();
++        if (path.string().rfind(root.string(), 0) != 0) return false;
++        // HQ-PATCH(cgroup-root): in a hybrid layout (WSL with systemd) the v2 group lives under <root>/unified, with
++        // no memory controller, and the memory controller is v1. A v2 group whose files aren't visible here is
++        // skipped, as the v1 branch below already does, so the v1 memory group's limit applies instead.
++        if (!std::filesystem::is_directory(path)) continue;
+         v2 = true;
+         while (path.string().rfind(root.string(), 0) == 0) {
+             std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");

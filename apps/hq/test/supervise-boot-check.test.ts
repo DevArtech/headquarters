@@ -64,7 +64,7 @@ if (throwaway) {
 `;
 
 let n = 0;
-function supervised(env: NodeJS.ProcessEnv = {}, opts: { flag?: boolean; initialMode?: string; typecheck?: string } = {}) {
+function supervised(env: NodeJS.ProcessEnv = {}, opts: { flag?: boolean; initialMode?: string; typecheck?: string; extraArgs?: string[] } = {}) {
   const root = path.join(dir, `s${++n}`);
   const watched = path.join(root, "src");
   fs.mkdirSync(watched, { recursive: true });
@@ -74,7 +74,7 @@ function supervised(env: NodeJS.ProcessEnv = {}, opts: { flag?: boolean; initial
   fs.writeFileSync(entry, STUB(root));
   const c = spawn(
     process.execPath,
-    [path.join(repoRoot, "scripts/supervise.mjs"), "--name", "test", "--entry", entry, "--root", root, "--watch", watched, ...(opts.flag === false ? [] : ["--boot-check"]), ...(opts.typecheck ? ["--typecheck", opts.typecheck] : [])],
+    [path.join(repoRoot, "scripts/supervise.mjs"), "--name", "test", "--entry", entry, "--root", root, "--watch", watched, ...(opts.flag === false ? [] : ["--boot-check"]), ...(opts.typecheck ? ["--typecheck", opts.typecheck] : []), ...(opts.extraArgs ?? [])],
     { cwd: path.join(repoRoot, "apps/hq"), env: { PATH: "/usr/bin:/bin", HOME: root, TMPDIR: os.tmpdir(), HQ_NO_DOTENV: "1", SUPERVISE_BOOT_CHECK_MS: "500", SUPERVISE_TYPECHECK_SETTLE_MS: "200", ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true },
   );
   const kill = () => {
@@ -556,8 +556,47 @@ test("a real scripts/boot-check-brain.mjs finishes a turn and closes when HQ doe
   assert.equal(brain.exitCode, 0);
 });
 
-test("HQ's supervisor has the flag and an outpost's doesn't", () => {
+test("HQ's supervisor has the flag and an outpost's doesn't; the local outpost has its own, which only it obeys", () => {
   const dev = (pkg: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, pkg, "package.json"), "utf8")).scripts.dev as string;
   assert.ok(dev("apps/hq").includes("--boot-check"));
   assert.ok(!dev("apps/outpost").includes("--boot-check"));
+  assert.ok(dev("apps/outpost").includes("--local-boot-check"));
+  assert.ok(dev("apps/outpost").includes("--local-typecheck"));
+});
+
+test("the local outpost's gates: a bad edit never replaces it, and the throwaway reaches nothing real", async () => {
+  const s = supervised({ OUTPOST_LOCAL: "1", SUPERVISE_MAX_CRASHES: "1", SUPERVISE_RETRY_MS: "3600000" }, { flag: false, extraArgs: ["--local-boot-check", "--local-typecheck", "echo typechecked"] });
+  await up(s);
+
+  // ready and stays up, serving nothing: enough for an outpost, where HQ's check would call it deaf
+  s.setMode("deaf");
+  s.edit();
+  await waitFor("the restart", () => s.lives().length === 2, { timeout: 20_000, logs: s.logs });
+  const env = s.checks()[0].env as Record<string, string>;
+  assert.match(env.HQ_URL, /^ws:\/\/127\.0\.0\.1:\d+\/ws\/outpost$/);
+  assert.ok(!env.HQ_URL.includes(":4800/"));
+  assert.ok(env.HOME.includes("hq-boot-check-"), "a temp $HOME, so no real agent records");
+  assert.ok(env.OUTPOST_ID_FILE.includes("hq-boot-check-"));
+  assert.equal(env.OUTPOST_LOCAL, undefined, "not hq-local");
+  assert.ok(s.logs().includes("typechecking: echo typechecked"));
+  assert.ok(!fs.readdirSync(path.join(s.root, "data")).includes("hq.json"));
+
+  // a crash on boot stays with the throwaway
+  const live = s.lives()[1].pid;
+  s.setMode("crash");
+  s.edit();
+  await waitFor("the rejection", () => fails(s) === 1, { timeout: 20_000, logs: s.logs });
+  assert.equal(s.lives().length, 2);
+  assert.ok(isAlive(live));
+  s.kill();
+});
+
+test("a remote outpost ignores the local gates", async () => {
+  const s = supervised({ SUPERVISE_MAX_CRASHES: "5" }, { flag: false, extraArgs: ["--local-boot-check", "--local-typecheck", "exit 1"] });
+  await up(s);
+  s.edit();
+  await waitFor("the restart", () => s.lives().length === 2, { timeout: 20_000, logs: s.logs });
+  assert.equal(s.checks().length, 0);
+  assert.ok(!s.logs().includes("typechecking"));
+  s.kill();
 });
