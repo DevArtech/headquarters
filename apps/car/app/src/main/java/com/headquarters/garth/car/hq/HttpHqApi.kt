@@ -1,5 +1,8 @@
 package com.headquarters.garth.car.hq
 
+import com.headquarters.garth.car.voice.AnnouncementFrame
+import com.headquarters.garth.car.voice.AnnouncementOutcome
+import com.headquarters.garth.car.voice.CarLinkApi
 import com.headquarters.garth.car.voice.HqApi
 import com.headquarters.garth.car.voice.HqException
 import com.headquarters.garth.car.voice.ReplyFrame
@@ -16,7 +19,7 @@ import org.json.JSONObject
  * Headquarters over HTTPS, with the car credential. Redirects are never followed, since that would carry the credential
  * somewhere else, and nothing here logs a header, a body or a transcript.
  */
-class HttpHqApi(private val base: String, private val credential: String) : HqApi {
+class HttpHqApi(private val base: String, private val credential: String) : HqApi, CarLinkApi, com.headquarters.garth.car.media.MediaLinkApi {
     private val open = Collections.synchronizedSet(mutableSetOf<HttpURLConnection>())
 
     @Volatile private var aborted = false
@@ -31,20 +34,100 @@ class HttpHqApi(private val base: String, private val credential: String) : HqAp
         call("/api/garth", "application/json", body.toByteArray(), readMillis = 20_000)
     }
 
+    override fun sayTapped(text: String, messageId: String, cutOff: Boolean) {
+        val body = JSONObject().put("text", text).put("messageId", messageId).put("cutOff", cutOff).put("tapped", true).toString()
+        call("/api/garth", "application/json", body.toByteArray(), readMillis = 20_000)
+    }
+
+    override fun panels(onEvent: (String?) -> Boolean) = readStream("/api/car/panels", { it }, onEvent)
+
+    /** An image a panel shows, by GET: at most [MAX_IMAGE_BYTES], as HQ allows no more. */
+    override fun image(ref: String): ByteArray {
+        val c = connect("/api/car/image?ref=${java.net.URLEncoder.encode(ref, "UTF-8")}", readMillis = 30_000)
+        try {
+            check(c)
+            if (c.contentLengthLong > MAX_IMAGE_BYTES) throw HqException(TurnError.HQ_FAILED, "image too large")
+            return c.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    if (out.size() > MAX_IMAGE_BYTES) throw HqException(TurnError.HQ_FAILED, "image too large")
+                }
+                out.toByteArray()
+            }
+        } catch (e: IOException) {
+            throw HqException(TurnError.HQ_UNREACHABLE)
+        } finally {
+            close(c)
+        }
+    }
+
     override fun speech(text: String): ByteArray {
         val body = JSONObject().put("text", text).toString()
         return call("/api/tts", "application/json", body.toByteArray(), readMillis = 60_000)
     }
 
-    override fun replies(messageId: String, since: Int, onEvent: (ReplyFrame?) -> Boolean) {
-        val c = connect("/api/car/replies?turn=${java.net.URLEncoder.encode(messageId, "UTF-8")}&since=$since", readMillis = STREAM_SILENCE_MILLIS)
+    override fun replies(messageId: String, since: Int, onEvent: (ReplyFrame?) -> Boolean) =
+        readStream("/api/car/replies?turn=${java.net.URLEncoder.encode(messageId, "UTF-8")}&since=$since", ::parse, onEvent)
+
+    override fun announcements(since: Long, onEvent: (AnnouncementFrame?) -> Boolean) =
+        readStream("/api/car/announcements?since=$since", ::parseAnnouncement, onEvent)
+
+    override fun acknowledge(id: Long, outcome: AnnouncementOutcome) {
+        val body = JSONObject().put("id", id).put("outcome", outcome.wire).toString()
+        call("/api/car/announcements/ack", "application/json", body.toByteArray(), readMillis = 20_000)
+    }
+
+    override fun alive() {
+        call("/api/car/announcements/alive", "application/json", "{}".toByteArray(), readMillis = 20_000)
+    }
+
+    override fun presence(inCar: Boolean) {
+        call("/api/car/presence", "application/json", JSONObject().put("inCar", inCar).toString().toByteArray(), readMillis = 20_000)
+    }
+
+    override fun connected(event: com.headquarters.garth.car.voice.CarConnected): com.headquarters.garth.car.voice.CarConnectedReply {
+        val reply = call("/api/car/connected", "application/json", event.toJson().toByteArray(), readMillis = 20_000)
+        return try {
+            com.headquarters.garth.car.voice.CarConnectedReply(JSONObject(String(reply)).optBoolean("wake", false))
+        } catch (_: org.json.JSONException) {
+            com.headquarters.garth.car.voice.CarConnectedReply(false)
+        }
+    }
+
+    override fun mediaReport(json: String): Boolean {
+        val reply = call("/api/car/media", "application/json", json.toByteArray(), readMillis = 20_000)
+        return try {
+            JSONObject(String(reply)).optBoolean("needQueue", false)
+        } catch (_: org.json.JSONException) {
+            false
+        }
+    }
+
+    override fun mediaCommands(onEvent: (String?) -> Boolean) = readStream("/api/car/media/commands", { it }, onEvent)
+
+    override fun mediaAck(json: String) {
+        call("/api/car/media/ack", "application/json", json.toByteArray(), readMillis = 20_000)
+    }
+
+    override fun trace(lines: List<String>) {
+        val body = JSONObject().put("lines", org.json.JSONArray(lines)).toString()
+        call("/api/car/trace", "application/json", body.toByteArray(), readMillis = 20_000)
+    }
+
+    /** Server-sent events: each data line parsed, a null for each keep-alive, until the stream ends or [onEvent] says stop. */
+    private fun <T : Any> readStream(path: String, parser: (String) -> T?, onEvent: (T?) -> Boolean) {
+        val c = connect(path, readMillis = STREAM_SILENCE_MILLIS)
         try {
             check(c)
             BufferedReader(c.inputStream.reader(Charsets.UTF_8)).use { lines ->
                 while (true) {
                     val line = lines.readLine() ?: return // the stream ended; the caller decides whether that was the end
                     val event = when {
-                        line.startsWith("data: ") -> parse(line.substring(6)) ?: continue
+                        line.startsWith("data: ") -> parser(line.substring(6)) ?: continue
                         line.startsWith(":") -> null
                         else -> continue
                     }
@@ -56,6 +139,13 @@ class HttpHqApi(private val base: String, private val credential: String) : HqAp
         } finally {
             close(c)
         }
+    }
+
+    private fun parseAnnouncement(data: String): AnnouncementFrame? = try {
+        val o = JSONObject(data)
+        AnnouncementFrame(id = o.getLong("id"), text = o.getString("text"), ttlMillis = o.getLong("ttlMs"))
+    } catch (_: org.json.JSONException) {
+        null
     }
 
     override fun abort() {
@@ -71,6 +161,7 @@ class HttpHqApi(private val base: String, private val credential: String) : HqAp
             say = if (o.has("say")) o.getString("say") else null,
             done = o.optBoolean("done", false),
             spoke = o.optBoolean("spoke", false),
+            quiet = o.optBoolean("quiet", false),
         )
     } catch (_: org.json.JSONException) {
         null
@@ -133,6 +224,7 @@ class HttpHqApi(private val base: String, private val credential: String) : HqAp
     companion object {
         private const val CONNECT_MILLIS = 8_000
         private const val STREAM_SILENCE_MILLIS = 40_000 // HQ sends a keep-alive every 15 s
+        private const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
 
         class Paired(val credential: String, val url: String)
 

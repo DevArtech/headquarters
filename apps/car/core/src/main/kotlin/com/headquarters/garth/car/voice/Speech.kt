@@ -4,29 +4,73 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.sqrt
 
 /**
- * When an utterance ends, by the rules in apps/web/src/stt.ts: its thresholds are copied from there.
+ * When an utterance ends. The starting thresholds are copied from apps/web/src/stt.ts, with changes for the car.
  *
- * The browser judges chunks of 2048 samples at its own rate, usually 48 kHz, so about 43 ms, and needs three loud ones to
- * call it speech. The car's microphone hands over far smaller buffers, and three of those would let a click count as
- * speech, so this judges windows of the same length whatever size the buffers are. Time is counted in samples, which keeps
- * it exact and testable.
+ * It judges windows of 683 samples, about 43 ms, as the browser does, whatever size the mic's buffers are. Time is
+ * counted in samples, which keeps it exact and testable.
+ *
+ * A turn signal's tick, a seatbelt chime or a door click is loud, but over within a window or two. So a window only
+ * counts as speech once at least [MIN_LOUD_WINDOWS] of the last [RECENT_WINDOWS] were loud: about 170 ms of sound within
+ * 340 ms, so choppy speech still counts. A shorter burst is ignored: it isn't speech and doesn't hold the pause open,
+ * and ticks one or two a second are too far apart to add up. Even a short "yes" lasts longer than that. Only the decision waits: every buffer is still recorded from the start.
+ *
+ * Loud means over [SPEECH_RMS] after a high-pass at about 200 Hz, which drops most road rumble and keeps speech. It also
+ * means clearly over the noise floor, which falls quickly in any lull and rises only slowly, so steady noise louder than
+ * [SPEECH_RMS] stops counting as speech after a few seconds, while speech, with its gaps between syllables, keeps the
+ * floor low.
+ *
+ * Exact zeros aren't quiet. A real mic always has some noise, so a window of nothing but zeros means the input was cut, as
+ * Android may do while the panel is hidden. See [holdDropouts].
  */
 class EndOfSpeechDetector {
     enum class Verdict { KEEP_LISTENING, SPEECH_ENDED, NO_SPEECH }
 
     private var carry = -1 // the first byte of a sample split across two buffers
     private var windowSamples = 0
-    private var windowSquares = 0.0
+    private var windowSquares = 0.0 // of the filtered signal
+    private var windowZeros = true // every raw sample in the window was zero
+    private var lastIn = 0.0 // the high-pass filter's state
+    private var lastOut = 0.0
     private var samples = 0L
     private var lastVoiceSample = 0L
-    private var voiced = 0
+    private var recent = 0 // the last RECENT_WINDOWS windows, a bit each, set if loud, newest lowest
+    private var inBurst = false
+    private var burstWasSpeech = false
+    private var deadSamples = 0L
+    private var levelSamples = 0
+    private var levelPeak = 0.0
+    private var levelWindows = 0
+    private var levelZeros = 0
 
-    /** The loudest window so far, 0 to 1. For logs when tuning: a level, never audio. */
+    /**
+     * Set while the panel is hidden. A dropout of zeros then doesn't count as the operator pausing, so a brief cut at the shift
+     * can't end their sentence. If it lasts [SILENCED_MS] the mic is taken to be gone and what was heard is sent. Not while the
+     * panel shows: some cars may gate a quiet mic to zeros, and that mustn't slow down the end of every turn.
+     */
+    var holdDropouts = false
+
+    /** Whether the recording ended because the input went dead. */
+    var silenced = false
+        private set
+
+    /** The loudest window so far, 0 to 1, after the filter. For logs when tuning: a level, never audio. */
     var peakRms = 0.0
         private set
 
+    /** The noise floor now, 0 to 1. For logs. */
+    var noiseFloor = FLOOR_START
+        private set
+
+    /** Loud bursts too short to be speech, such as a turn signal's ticks. For logs. */
+    var ignoredBursts = 0
+        private set
+
+    /** What a window must be over to be loud, now. */
+    val threshold: Double get() = maxOf(SPEECH_RMS, noiseFloor * NOISE_MARGIN)
+
     /** Whether there has been enough to call it speech. */
-    val heardSpeech: Boolean get() = voiced >= VOICED_WINDOWS
+    var heardSpeech = false
+        private set
 
     fun feed(pcm: ByteArray, length: Int): Verdict {
         var i = 0
@@ -44,8 +88,12 @@ class EndOfSpeechDetector {
                 break
             }
             val sample = (pcm[i++].toInt() shl 8) or low
+            if (sample != 0) windowZeros = false
             val value = sample / 32768.0
-            windowSquares += value * value
+            val filtered = HIGH_PASS * (lastOut + value - lastIn)
+            lastIn = value
+            lastOut = filtered
+            windowSquares += filtered * filtered
             samples++
             if (++windowSamples == WINDOW_SAMPLES) {
                 closeWindow()?.let { verdict = it }
@@ -57,19 +105,62 @@ class EndOfSpeechDetector {
 
     private fun closeWindow(): Verdict? {
         val rms = sqrt(windowSquares / windowSamples)
+        val zeros = windowZeros
         windowSamples = 0
         windowSquares = 0.0
+        windowZeros = true
         if (rms > peakRms) peakRms = rms
-        if (rms > SPEECH_RMS) {
-            voiced++
+        levelSamples += WINDOW_SAMPLES
+        levelWindows++
+        if (zeros) levelZeros++
+        if (rms > levelPeak) levelPeak = rms
+        if (zeros && holdDropouts) {
+            deadSamples += WINDOW_SAMPLES
+            lastVoiceSample += WINDOW_SAMPLES // no signal isn't a pause, so the clock on the pause stands still
+            if (heardSpeech && deadSamples > SILENCED_MS * SAMPLE_RATE / 1000) {
+                silenced = true
+                return Verdict.SPEECH_ENDED
+            }
+        } else {
+            deadSamples = 0
+        }
+        val loud = !zeros && rms > threshold // against the floor before this window moves it
+        noiseFloor = if (rms < noiseFloor) {
+            maxOf(FLOOR_MIN, noiseFloor + (rms - noiseFloor) * FLOOR_FALL)
+        } else {
+            minOf(rms, noiseFloor * FLOOR_RISE)
+        }
+        recent = ((recent shl 1) or (if (loud) 1 else 0)) and RECENT_MASK
+        if (loud && Integer.bitCount(recent) >= MIN_LOUD_WINDOWS) {
+            heardSpeech = true
             lastVoiceSample = samples
+            burstWasSpeech = true
+        }
+        if (recent == 0) {
+            if (inBurst && !burstWasSpeech) ignoredBursts++
+            inBurst = false
+            burstWasSpeech = false
+        } else {
+            inBurst = true
         }
         return when {
-            heardSpeech && samples - lastVoiceSample > END_PAUSE_MS * SAMPLE_RATE / 1000 -> Verdict.SPEECH_ENDED
+            // not on a loud window: it may be the start of a word that's yet to count, and a tick only waits a window or two
+            heardSpeech && !loud && samples - lastVoiceSample > END_PAUSE_MS * SAMPLE_RATE / 1000 -> Verdict.SPEECH_ENDED
             !heardSpeech && samples > NO_SPEECH_MS * SAMPLE_RATE / 1000 -> Verdict.NO_SPEECH
             samples > MAX_MS * SAMPLE_RATE / 1000 -> Verdict.SPEECH_ENDED
             else -> null
         }
+    }
+
+    /** About once a second, the level and how much of it was zeros, for telling a cut mic from a quiet one in the car. Null in between. */
+    fun levelsEverySecond(): String? {
+        if (levelSamples < SAMPLE_RATE) return null
+        val line = "peak rms ${"%.4f".format(levelPeak)}, floor ${"%.4f".format(noiseFloor)}, $levelZeros of $levelWindows windows zero"
+        levelSamples = 0
+        levelPeak = 0.0
+        levelWindows = 0
+        levelZeros = 0
+        return line
     }
 
     companion object {
@@ -78,8 +169,19 @@ class EndOfSpeechDetector {
         const val END_PAUSE_MS = 1_300L // END_PAUSE_MS: this much quiet after speech ends the utterance
         const val NO_SPEECH_MS = 10_000L // NO_SPEECH_MS: give up if nothing is said
         const val MAX_MS = 110_000L // MAX_MS: HQ accepts two minutes
-        const val VOICED_WINDOWS = 3 // "voiced >= 3" in stt.ts
+        const val SILENCED_MS = 5_000L // zeros for this long with the panel hidden: the mic has gone, so send what was heard
         const val WINDOW_SAMPLES = 683 // 2048 samples at 48 kHz, in samples at 16 kHz
+        const val MIN_LOUD_WINDOWS = 4 // about 170 ms of loud...
+        const val RECENT_WINDOWS = 8 // ...within about 340 ms, before it counts as speech; a tick lasts a window or two
+        private const val RECENT_MASK = 0xff // RECENT_WINDOWS bits
+        const val NOISE_MARGIN = 2.5 // loud is this far over the noise floor
+        const val FLOOR_START = SPEECH_RMS / NOISE_MARGIN
+        const val FLOOR_MIN = 0.0005
+        const val FLOOR_FALL = 0.5 // of the way down to a quieter window, each window
+        const val FLOOR_RISE = 1.02 // each window at most, about 1.6 times a second
+
+        /** A one-pole high-pass at about 200 Hz: RC / (RC + dt). */
+        private val HIGH_PASS: Double = (1.0 / (2 * Math.PI * 200.0)).let { rc -> rc / (rc + 1.0 / SAMPLE_RATE) }
     }
 }
 

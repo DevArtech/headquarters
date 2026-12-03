@@ -11,8 +11,10 @@ android {
         applicationId = "com.headquarters.garth.car"
         minSdk = 26 // AudioFocusRequest
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 24
+        versionName = "0.1.23"
+        // Headquarters' web app, opened by the launcher icon. The app's asset link is checked against this host.
+        manifestPlaceholders["hqHost"] = "hq-machine.tailnet-example.ts.net"
     }
 
     compileOptions {
@@ -33,6 +35,8 @@ dependencies {
     implementation(project(":core"))
     implementation("androidx.car.app:app:1.7.0")
     implementation("androidx.car.app:app-projected:1.7.0") // CarAudioRecord needs this at runtime on Android Auto
+    implementation("com.google.androidbrowserhelper:androidbrowserhelper:2.7.4") // the launcher's Trusted Web Activity
+    implementation("androidx.media:media:1.7.0") // MediaControllerCompat: a music app's shuffle and repeat modes (PhoneMediaReader)
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.car.app:app-testing:1.7.0")

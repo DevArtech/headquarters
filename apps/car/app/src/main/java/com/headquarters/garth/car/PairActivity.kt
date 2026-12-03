@@ -2,12 +2,15 @@ package com.headquarters.garth.car
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -37,6 +40,8 @@ class PairActivity : Activity() {
     private lateinit var pair: Button
     private lateinit var mic: Button
     private lateinit var forget: Button
+    private lateinit var mediaStatus: TextView
+    private lateinit var mediaAccess: Button
     private val main = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,11 +71,22 @@ class PairActivity : Activity() {
                 refresh()
             }
         }
+        mediaStatus = TextView(this).apply { textSize = 14f }
+        mediaAccess = Button(this).apply {
+            text = getString(R.string.media_access)
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                } catch (_: ActivityNotFoundException) {
+                    mediaStatus.text = getString(R.string.media_off)
+                }
+            }
+        }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(space, space, space, space)
-            for (view in listOf<View>(status, field, pair, mic, forget)) {
+            for (view in listOf<View>(status, field, pair, mic, forget, mediaStatus, mediaAccess)) {
                 addView(view, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = space })
             }
         }
@@ -81,6 +97,8 @@ class PairActivity : Activity() {
         setContentView(scroll)
         takeLink(intent)
         refresh()
+        CarLinkService.start(this) // opening this once is also what lets it start at boot from then on
+        if (store.load() != null && hasMic()) askForNotifications()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -112,6 +130,10 @@ class PairActivity : Activity() {
         }
         mic.visibility = if (micAllowed) View.GONE else View.VISIBLE
         forget.visibility = if (paired != null) View.VISIBLE else View.GONE
+        val media = PhoneMediaReader.accessGranted(this)
+        mediaStatus.text = getString(if (media) R.string.media_on else R.string.media_off)
+        mediaAccess.visibility = if (media) View.GONE else View.VISIBLE
+        if (media && paired != null) CarLinkService.start(this) // a grant just made is noticed at once
     }
 
     private fun host(url: String) = URI(url).host ?: url
@@ -154,7 +176,8 @@ class PairActivity : Activity() {
                 } else {
                     field.setText("")
                     refresh()
-                    if (!hasMic()) askForMic()
+                    CarLinkService.start(this) // so it reports with the new credential
+                    if (!hasMic()) askForMic() else askForNotifications()
                 }
             }
         }
@@ -169,12 +192,21 @@ class PairActivity : Activity() {
 
     private fun askForMic() = requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
 
+    /** For announcements on the car's screen when they can't be said. Everything else works without it. */
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refresh()
+        if (requestCode == REQUEST_MIC) askForNotifications()
     }
 
     private companion object {
         const val REQUEST_MIC = 1
+        const val REQUEST_NOTIFICATIONS = 2
     }
 }

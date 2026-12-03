@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long press on the launcher icon. targetPackage can't be a placeholder here, so it must match applicationId. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_pair"
+        android:shortcutId="pair_car"
+        android:shortcutLongLabel="@string/shortcut_pair_long"
+        android:shortcutShortLabel="@string/shortcut_pair">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.headquarters.garth.car.PairActivity"
+            android:targetPackage="com.headquarters.garth.car" />
+    </shortcut>
+</shortcuts>

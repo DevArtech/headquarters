@@ -37,6 +37,13 @@ private class RecordingFocus(var grant: Boolean = true) : AudioFocusGate {
     var held = false
     var acquires = 0
     var onLost: () -> Unit = {}
+    var borrow: () -> Unit = {}
+    var giveBack: () -> Unit = {}
+
+    override fun onBorrowed(borrowed: () -> Unit, returned: () -> Unit) {
+        borrow = borrowed
+        giveBack = returned
+    }
 
     override fun acquire(onLost: () -> Unit): Boolean {
         acquires++
@@ -114,11 +121,14 @@ class VoiceControllerTest {
     }
 
     @Test
-    fun `focus is held for the turn and released at idle`() {
+    fun `focus is held while recording and speaking, not while thinking, and released at idle`() {
         val c = controller()
         c.talk()
         assertTrue(focus.held)
-        scheduler.advance(8_999)
+        scheduler.advance(4_500)
+        assertEquals(THINKING, c.state)
+        assertFalse("the music plays while it thinks", focus.held)
+        scheduler.advance(4_499)
         assertEquals(SPEAKING, c.state)
         assertTrue(focus.held)
         scheduler.advance(1)
@@ -181,7 +191,8 @@ class VoiceControllerTest {
         assertEquals(THINKING, c.state)
         c.talk()
         assertEquals(LISTENING, c.state)
-        assertEquals(1, focus.acquires)
+        assertEquals("asked again, as thinking had let it go", 2, focus.acquires)
+        assertTrue(focus.held)
         scheduler.advance(2_000)
         assertEquals(LISTENING, c.state)
     }
@@ -262,6 +273,7 @@ class VoiceControllerTest {
         val cutOffs = mutableListOf<Boolean>()
         var cancels = 0
         var audio = 0
+        var ended = 0
 
         override fun begin(listener: TurnListener, cutOff: Boolean) {
             this.listener = listener
@@ -272,7 +284,9 @@ class VoiceControllerTest {
             audio += length
         }
 
-        override fun audioEnded() = Unit
+        override fun audioEnded() {
+            ended++
+        }
 
         override fun cancel() {
             cancels++
@@ -282,25 +296,45 @@ class VoiceControllerTest {
     private class ManualCapture : VoiceCapture {
         var sink: CaptureSink? = null
         var starts = 0
+        var stops = 0
+        val hidden = mutableListOf<Boolean>()
 
         override fun start(sink: CaptureSink) {
             this.sink = sink
             starts++
         }
 
-        override fun stop() = Unit
+        override fun stop() {
+            stops++
+        }
+
+        override fun panelHidden(hidden: Boolean) {
+            this.hidden += hidden
+        }
     }
 
     private class ManualPlayer : ReplyPlayer {
         var onFinished: (() -> Unit)? = null
         var stops = 0
+        var plays = 0
+        var pauses = 0
+        var resumes = 0
 
         override fun play(reply: ReplyAudio, onFinished: () -> Unit, onFailed: (TurnError) -> Unit) {
+            plays++
             this.onFinished = onFinished
         }
 
         override fun stop() {
             stops++
+        }
+
+        override fun pause() {
+            pauses++
+        }
+
+        override fun resume() {
+            resumes++
         }
     }
 
@@ -378,6 +412,23 @@ class VoiceControllerTest {
         capture.sink!!.onFailed(TurnError.NO_SPEECH)
         assertEquals(ERROR, c.state)
         assertEquals(listOf(TurnError.NO_SPEECH), voice.said)
+    }
+
+    @Test
+    fun `silent car cues open the microphone immediately and keep the full voice turn working`() {
+        val capture = ManualCapture()
+        val c = VoiceController(
+            capture, FakeTurnBackend(scheduler, 1_000, 2_000),
+            FakeReplyPlayer(scheduler, speakMillis = 3_000),
+            SilentToneCues, focus, scheduler,
+        )
+        c.talk()
+        assertEquals(LISTENING, c.state)
+        assertEquals(1, capture.starts)
+        c.talk()
+        assertEquals(TRANSCRIBING, c.state)
+        scheduler.advance(1_000 + 2_000 + 3_000)
+        assertEquals(IDLE, c.state)
     }
 
     @Test
@@ -487,6 +538,432 @@ class VoiceControllerTest {
         assertEquals(0, backend.audio)
         capture.sink!!.onAudio(ByteArray(10), 10)
         assertEquals(10, backend.audio)
+    }
+
+    @Test
+    fun `the backup camera coming up while listening leaves the mic open`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        c.panelHidden()
+        assertEquals(LISTENING, c.state)
+        assertEquals(0, capture.stops)
+        assertEquals(0, backend.ended)
+        assertEquals(0, backend.cancels)
+        assertTrue(focus.held)
+        assertEquals(listOf(true), capture.hidden)
+    }
+
+    @Test
+    fun `speech ending while hidden sends the turn as usual, and its reply is said`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, capture = capture, player = player)
+        c.talk()
+        c.panelHidden()
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        capture.sink!!.onSpeechEnded()
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, capture.stops)
+        assertEquals(1, backend.ended)
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        assertEquals(1, player.plays)
+        player.onFinished!!()
+        assertEquals(IDLE, c.state)
+        scheduler.advance(120_000)
+        assertEquals("no timer was left behind", 1, backend.ended)
+    }
+
+    @Test
+    fun `back on screen while still listening, Talk ends it`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        c.panelHidden()
+        c.panelShown()
+        assertEquals(LISTENING, c.state)
+        assertEquals(listOf(true, false), capture.hidden)
+        c.talk()
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+    }
+
+    @Test
+    fun `a hidden mic that keeps delivering stops at the limit even if the speech never ends`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        c.panelHidden()
+        repeat(114) {
+            capture.sink!!.onAudio(ByteArray(10), 10)
+            scheduler.advance(1_000)
+        }
+        assertEquals(LISTENING, c.state)
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        scheduler.advance(1_000)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+        assertEquals(1, capture.stops)
+    }
+
+    @Test
+    fun `the limit holds with the panel on screen too, where a blocked read used to wait for a tap`() {
+        val backend = ManualBackend()
+        val c = manual(backend = backend, capture = ManualCapture())
+        c.talk()
+        scheduler.advance(114_999)
+        assertEquals(LISTENING, c.state)
+        scheduler.advance(1)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+    }
+
+    @Test
+    fun `a hidden mic that stops delivering sends what it heard, and isn't held open`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        c.panelHidden()
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        scheduler.advance(5_000)
+        assertEquals("it delivered in that time", LISTENING, c.state)
+        scheduler.advance(5_000)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+        assertEquals(0, backend.cancels)
+        assertEquals(1, capture.stops)
+    }
+
+    @Test
+    fun `a mic that keeps delivering isn't taken for stalled`() {
+        val capture = ManualCapture()
+        val c = manual(capture = capture)
+        c.talk()
+        c.panelHidden()
+        repeat(60) {
+            capture.sink!!.onAudio(ByteArray(10), 10)
+            scheduler.advance(1_000)
+        }
+        assertEquals(LISTENING, c.state)
+    }
+
+    @Test
+    fun `an empty read doesn't count as the mic delivering`() {
+        val capture = ManualCapture()
+        val c = manual(capture = capture)
+        c.talk()
+        c.panelHidden()
+        repeat(10) {
+            capture.sink!!.onAudio(ByteArray(10), 0)
+            scheduler.advance(1_000)
+        }
+        assertEquals(TRANSCRIBING, c.state)
+    }
+
+    @Test
+    fun `the mic failing part way through sends what it heard rather than lose it`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val voice = RecordingVoice()
+        val c = manual(backend = backend, capture = capture, voice = voice)
+        c.talk()
+        c.panelHidden()
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        capture.sink!!.onFailed(TurnError.MIC_FAILED)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+        assertEquals(0, backend.cancels)
+        assertEquals(emptyList<TurnError>(), voice.said)
+    }
+
+    @Test
+    fun `the mic failing before it heard anything is still said aloud`() {
+        val capture = ManualCapture()
+        val voice = RecordingVoice()
+        val c = manual(capture = capture, voice = voice)
+        c.talk()
+        capture.sink!!.onFailed(TurnError.MIC_FAILED)
+        assertEquals(ERROR, c.state)
+        assertEquals(listOf(TurnError.MIC_FAILED), voice.said)
+    }
+
+    @Test
+    fun `a stuck reader failing after its recording is over leaves the turn alone`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        capture.sink!!.onAudio(ByteArray(10), 10)
+        c.talk()
+        capture.sink!!.onFailed(TurnError.MIC_FAILED)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(0, backend.cancels)
+    }
+
+    @Test
+    fun `saying nothing while hidden gives up as it does on screen`() {
+        val capture = ManualCapture()
+        val voice = RecordingVoice()
+        val c = manual(capture = capture, voice = voice)
+        c.talk()
+        c.panelHidden()
+        capture.sink!!.onFailed(TurnError.NO_SPEECH)
+        assertEquals(ERROR, c.state)
+        assertEquals(listOf(TurnError.NO_SPEECH), voice.said)
+    }
+
+    @Test
+    fun `an abandoned recording's watch and limit die with it`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        c.panelHidden()
+        c.reset()
+        scheduler.advance(120_000)
+        assertEquals(IDLE, c.state)
+        assertEquals(0, backend.ended)
+    }
+
+    @Test
+    fun `hiding twice sets one watch, and it's gone once it has fired`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        c.panelHidden()
+        c.panelHidden()
+        scheduler.advance(5_000)
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+        scheduler.advance(20_000)
+        assertEquals(1, backend.ended)
+    }
+
+    @Test
+    fun `a quiet turn goes back to idle with no words, no error and no focus taken`() {
+        val voice = RecordingVoice()
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(voice = voice, backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        val acquired = focus.acquires
+        backend.listener!!.onQuiet()
+        assertEquals(IDLE, c.state)
+        assertEquals(emptyList<TurnError>(), voice.said)
+        assertEquals(0, player.plays)
+        assertFalse("the music plays on", focus.held)
+        assertEquals("no focus asked for after it", acquired, focus.acquires)
+        scheduler.advance(10_000)
+        assertEquals(IDLE, c.state)
+        c.talk()
+        assertEquals("nothing was owed, so the next turn wasn't cut off", false, backend.cutOffs.last())
+    }
+
+    @Test
+    fun `a turn with no answer and no quiet still says so`() {
+        val voice = RecordingVoice()
+        val backend = ManualBackend()
+        val c = manual(voice = voice, backend = backend)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onFailed(TurnError.NO_ANSWER)
+        assertEquals(ERROR, c.state)
+        assertEquals(listOf(TurnError.NO_ANSWER), voice.said)
+    }
+
+    @Test
+    fun `the backup camera coming up while thinking doesn't stop the turn, and the reply is still said`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        c.panelHidden()
+        assertEquals(THINKING, c.state)
+        assertEquals(0, backend.cancels)
+        assertFalse("none is held while thinking", focus.held)
+        backend.listener!!.onReply(FakeReply)
+        assertEquals(SPEAKING, c.state)
+        assertTrue(focus.held)
+        assertEquals(1, player.plays)
+        c.panelHidden()
+        assertEquals(0, player.stops)
+        player.onFinished!!()
+        assertEquals(IDLE, c.state)
+        assertFalse(focus.held)
+    }
+
+    @Test
+    fun `focus borrowed during a reply holds it and carries on when it comes back`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        focus.borrow()
+        assertEquals(SPEAKING, c.state)
+        assertEquals(1, player.pauses)
+        assertEquals(0, player.stops)
+        assertEquals(0, backend.cancels)
+        focus.giveBack()
+        assertEquals(1, player.resumes)
+        scheduler.advance(600_000)
+        assertEquals("the limit no longer applies", SPEAKING, c.state)
+        player.onFinished!!()
+        assertEquals(IDLE, c.state)
+    }
+
+    @Test
+    fun `a lend while transcribing isn't ours, so the reply asks for focus and a lend after that holds it`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        focus.borrow()
+        assertEquals(TRANSCRIBING, c.state)
+        assertFalse(focus.held)
+        backend.listener!!.onTranscript()
+        val before = focus.acquires
+        backend.listener!!.onReply(FakeReply)
+        assertEquals(before + 1, focus.acquires)
+        assertEquals(1, player.plays)
+        assertEquals(0, player.pauses)
+        focus.borrow()
+        assertEquals(1, player.pauses)
+        focus.giveBack()
+        assertEquals(1, player.resumes)
+    }
+
+    @Test
+    fun `focus never returned gives up in the end, so the music isn't kept waiting`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        focus.borrow()
+        scheduler.advance(119_999)
+        assertEquals(SPEAKING, c.state)
+        scheduler.advance(1)
+        assertEquals(IDLE, c.state)
+        assertEquals(1, player.stops)
+        assertEquals(1, backend.cancels)
+        assertFalse(focus.held)
+        focus.giveBack()
+        assertEquals("too late to matter", 0, player.resumes)
+    }
+
+    @Test
+    fun `Talk while focus is borrowed asks for focus again before opening the mic`() {
+        val backend = ManualBackend()
+        val c = manual(backend = backend)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        focus.borrow()
+        val before = focus.acquires
+        c.talk()
+        assertEquals(LISTENING, c.state)
+        assertEquals(before + 1, focus.acquires)
+        scheduler.advance(120_000)
+        assertEquals("the old limit went with the old turn, and the mic's timer ended this one", TRANSCRIBING, c.state)
+    }
+
+    @Test
+    fun `focus taken for good during a reply still stops it, for the music the operator asked for`() {
+        val backend = ManualBackend()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, player = player)
+        c.talk()
+        c.talk()
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        focus.borrow()
+        focus.onLost()
+        assertEquals(IDLE, c.state)
+        assertEquals(1, player.stops)
+        scheduler.advance(120_000)
+        assertEquals(IDLE, c.state)
+    }
+
+    @Test
+    fun `focus borrowed while listening leaves the recording going`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        focus.borrow()
+        assertEquals(LISTENING, c.state)
+        assertEquals(0, capture.stops)
+        assertEquals(0, backend.cancels)
+        focus.giveBack()
+        assertEquals(LISTENING, c.state)
+        capture.sink!!.onSpeechEnded()
+        assertEquals(TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+    }
+
+    @Test
+    fun `focus borrowed while listening goes with the recording's focus, and the reply asks afresh`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val player = ManualPlayer()
+        val c = manual(backend = backend, capture = capture, player = player)
+        c.talk()
+        focus.borrow()
+        capture.sink!!.onSpeechEnded()
+        assertFalse(focus.held)
+        backend.listener!!.onTranscript()
+        backend.listener!!.onReply(FakeReply)
+        assertEquals(SPEAKING, c.state)
+        assertTrue(focus.held)
+        assertEquals(1, player.plays)
+        assertEquals("only the recording's lend paused anything", 1, player.pauses)
+        focus.giveBack()
+        assertEquals("a return to a request let go of means nothing", 0, player.resumes)
+        scheduler.advance(120_000)
+        assertEquals("and the old limit went with it", SPEAKING, c.state)
+    }
+
+    @Test
+    fun `the recording's own limit comes before the wait on borrowed focus`() {
+        val backend = ManualBackend()
+        val capture = ManualCapture()
+        val c = manual(backend = backend, capture = capture)
+        c.talk()
+        focus.borrow()
+        scheduler.advance(115_000)
+        assertEquals("sent, not dropped", TRANSCRIBING, c.state)
+        assertEquals(1, backend.ended)
+        assertEquals(0, backend.cancels)
+    }
+
+    @Test
+    fun `focus taken for good while listening still stops the recording`() {
+        val capture = ManualCapture()
+        val c = manual(capture = capture)
+        c.talk()
+        focus.borrow()
+        focus.onLost()
+        assertEquals(ERROR, c.state)
+        assertEquals(1, capture.stops)
     }
 
     @Test

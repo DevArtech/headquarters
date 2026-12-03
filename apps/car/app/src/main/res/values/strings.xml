@@ -4,6 +4,13 @@
     <!-- Must stay the same in every state: see TalkScreen. -->
     <string name="talk">Talk</string>
 
+    <!-- The launcher icon's long-press menu. -->
+    <string name="shortcut_pair">Pair car</string>
+    <string name="shortcut_pair_long">Pair the car app</string>
+
+    <!-- Headquarters' web manifest share_target, in the Trusted Web Activity's form, which has no url field: a shared link arrives as text. -->
+    <string name="share_target" translatable="false">{\"action\":\"/share-target\",\"method\":\"POST\",\"enctype\":\"multipart/form-data\",\"params\":{\"title\":\"title\",\"text\":\"text\",\"files\":[{\"name\":\"files\",\"accept\":[\"*/*\"]}]}}</string>
+
     <!-- The phone's pairing screen, used parked. -->
     <string name="pair_hint">Pairing text from Headquarters</string>
     <string name="pair_action">Pair</string>
@@ -18,6 +25,12 @@
     <string name="pair_refused">Headquarters refused that code. It may be used up or expired, so ask G.A.R.T.H. for a new one.</string>
     <string name="pair_not_saved">This phone couldn\'t store the pairing securely. Ask G.A.R.T.H. for a new code and try again.</string>
     <string name="pair_unreachable">Can\'t reach Headquarters. Check that Tailscale is on, on this phone.</string>
+    <string name="media_access">Notification access</string>
+    <string name="media_on">Phone music: on. G.A.R.T.H. sees what your music apps play (title, artist, album, position and queue only, never notifications) and can pause, skip and jump for you.</string>
+    <string name="media_off">Phone music: off. To let G.A.R.T.H. see and control what plays in any music app, such as Jellyfin, turn on Notification access for G.A.R.T.H. Only the song and its controls are read, never a notification.</string>
+    <string name="link_channel">Car link</string>
+    <string name="link_notification">Watching for Android Auto, so G.A.R.T.H. knows when you\'re driving.</string>
+    <string name="announcement_channel">G.A.R.T.H. in the car</string>
     <string name="talk_done">Done</string>
     <string name="state_idle">STANDING BY</string>
     <string name="state_listening">LISTENING</string>

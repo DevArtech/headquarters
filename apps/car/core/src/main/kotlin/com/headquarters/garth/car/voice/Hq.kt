@@ -46,8 +46,11 @@ data class PairingLink(val url: String, val code: String) {
     }
 }
 
-/** A frame of a turn's reply stream (GET /api/car/replies): its state, perhaps a sentence to say. */
-data class ReplyFrame(val seq: Int, val state: String, val say: String? = null, val done: Boolean = false, val spoke: Boolean = false)
+/**
+ * A frame of a turn's reply stream (GET /api/car/replies): its state, perhaps a sentence to say. [quiet] on the end frame: the turn
+ * said nothing on purpose (a song change, where a reply would pause the music), so it ends without a word, not as no answer.
+ */
+data class ReplyFrame(val seq: Int, val state: String, val say: String? = null, val done: Boolean = false, val spoke: Boolean = false, val quiet: Boolean = false)
 
 class HqException(val error: TurnError, message: String = error.name) : Exception(message)
 
@@ -55,6 +58,9 @@ class HqException(val error: TurnError, message: String = error.name) : Exceptio
 interface HqApi {
     fun transcribe(float32: ByteArray): String
     fun say(text: String, messageId: String, cutOff: Boolean)
+
+    /** The words of a button tapped on a panel, which HQ tells G.A.R.T.H. were tapped rather than heard. */
+    fun sayTapped(text: String, messageId: String, cutOff: Boolean) = say(text, messageId, cutOff)
 
     /** Blocks until the stream ends. [onEvent] gets each frame, or null for a keep-alive, and returns false to stop reading. */
     fun replies(messageId: String, since: Int, onEvent: (ReplyFrame?) -> Boolean)
@@ -77,12 +83,70 @@ class StreamedReply : ReplyAudio {
 
     private val queue = LinkedBlockingQueue<Next>()
 
+    @Volatile private var lastWords = ""
+    override val endsOnQuestion: Boolean get() = endsOnQuestion(lastWords)
+
+    /** The sentence just added, as it was written: a clip of it has no words to look at. */
+    fun said(sentence: String) {
+        lastWords = sentence
+    }
+
     fun add(part: Part) = queue.add(Next.Play(part))
     fun finish() = queue.add(Next.End)
     fun fail(error: TurnError) = queue.add(Next.Failed(error))
 
     /** The next thing to do. A silence longer than [waitMillis] ends the reply, rather than hold the operator's music paused. */
     fun next(waitMillis: Long): Next = queue.poll(waitMillis, TimeUnit.MILLISECONDS) ?: Next.End
+
+    /** As [next], but null if nothing comes within [waitMillis]. */
+    fun nextOrNull(waitMillis: Long): Next? = queue.poll(waitMillis, TimeUnit.MILLISECONDS)
+
+    /**
+     * The next thing to play, or null for a gap: everything written has been heard, by the player's own count of frames
+     * still to play, and nothing more has come. Time [paused], with the camera up say, counts for nothing, as what's held is
+     * still to be heard. A count that stops moving while playing, a stuck track, is a gap after [stuckMillis], but only once
+     * [dropStuck] has thrown away what it still holds: once the focus goes, nothing may play until it's asked for again.
+     * Null too once [stopped].
+     */
+    fun nextOrGap(
+        paused: () -> Boolean,
+        unheardFrames: () -> Long,
+        stopped: () -> Boolean,
+        dropStuck: () -> Unit,
+        pollMillis: Long = 20,
+        stuckMillis: Long = 2_000,
+    ): Next? {
+        var last = -1L
+        var still = 0L
+        while (!stopped()) {
+            nextOrNull(pollMillis)?.let { return it }
+            if (paused()) continue
+            val unheard = unheardFrames()
+            if (unheard <= 0) return null
+            if (unheard == last) still += pollMillis else still = 0
+            last = unheard
+            if (still >= stuckMillis) {
+                dropStuck()
+                return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * After a gap: what comes within [waitMillis], or [Next.End] if nothing does. Time [paused] doesn't count, so the camera
+     * taking the audio in a gap gets the reply's full two minutes to come back. Null once [stopped], at once.
+     */
+    fun nextAfterGap(waitMillis: Long, paused: () -> Boolean, stopped: () -> Boolean, pollMillis: Long = 50): Next? {
+        var waited = 0L
+        while (!stopped()) {
+            nextOrNull(pollMillis)?.let { return it }
+            if (paused()) continue
+            waited += pollMillis
+            if (waited >= waitMillis) return Next.End
+        }
+        return null
+    }
 }
 
 /**
@@ -98,7 +162,7 @@ class HqTurnBackend(
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val firstWordsMillis: Long = 90_000,
 ) : TurnBackend {
-    private class Turn(val listener: TurnListener, val cutOff: Boolean) {
+    private class Turn(val listener: TurnListener, val cutOff: Boolean, val typed: String? = null) {
         val recording = Float32Recording()
         val speech = EndOfSpeechDetector()
 
@@ -110,6 +174,12 @@ class HqTurnBackend(
 
     override fun begin(listener: TurnListener, cutOff: Boolean) {
         current = Turn(listener, cutOff)
+    }
+
+    override fun typed(listener: TurnListener, cutOff: Boolean, words: String) {
+        val t = Turn(listener, cutOff, words)
+        current = t
+        spawn { run(t) }
     }
 
     override fun audio(pcm: ByteArray, length: Int) {
@@ -135,21 +205,22 @@ class HqTurnBackend(
     private fun run(t: Turn) {
         var reply: StreamedReply? = null
         try {
-            if (!synchronized(t.speech) { t.speech.heardSpeech }) throw HqException(TurnError.NO_SPEECH)
+            if (t.typed == null && !synchronized(t.speech) { t.speech.heardSpeech }) throw HqException(TurnError.NO_SPEECH)
             val client = api() ?: throw HqException(TurnError.NOT_PAIRED)
             t.client = client
             if (t.cancelled) return client.abort()
 
-            val words = reliably(t) { client.transcribe(t.recording.bytes()) }.trim()
+            val words = t.typed?.trim() ?: reliably(t) { client.transcribe(t.recording.bytes()) }.trim()
             if (words.none { it.isLetterOrDigit() }) throw HqException(TurnError.NO_SPEECH)
             tell(t) { onTranscript() }
 
             val id = newId()
-            reliably(t) { client.say(words, id, t.cutOff) }
+            reliably(t) { if (t.typed != null) client.sayTapped(words, id, t.cutOff) else client.say(words, id, t.cutOff) }
 
             val deadline = now() + firstWordsMillis
             var seen = 0
             var finished = false
+            var quiet = false
             var lostConnections = 0
             while (!finished && !t.cancelled) {
                 try {
@@ -167,15 +238,17 @@ class HqTurnBackend(
                             val part = voiced(client, sentence)
                             val started = reply
                             if (started != null) {
+                                started.said(sentence)
                                 started.add(part)
                             } else {
-                                val first = StreamedReply().also { it.add(part) }
+                                val first = StreamedReply().also { it.said(sentence); it.add(part) }
                                 reply = first
                                 tell(t) { onReply(first) }
                             }
                         }
                         if (frame.done) {
                             finished = true
+                            quiet = frame.quiet
                             return@replies false
                         }
                         if (reply == null && now() > deadline) throw HqException(TurnError.TOO_SLOW)
@@ -197,7 +270,11 @@ class HqTurnBackend(
             }
             if (t.cancelled) return
             val started = reply
-            if (started != null) started.finish() else throw HqException(TurnError.NO_ANSWER)
+            when {
+                started != null -> started.finish()
+                quiet -> tell(t) { onQuiet() }
+                else -> throw HqException(TurnError.NO_ANSWER)
+            }
         } catch (e: HqException) {
             if (t.cancelled) return
             val started = reply

@@ -64,6 +64,7 @@ private class Heard : TurnListener {
     var transcripts = 0
     var reply: StreamedReply? = null
     var error: TurnError? = null
+    var quiet = 0
 
     override fun onTranscript() {
         transcripts++
@@ -71,6 +72,10 @@ private class Heard : TurnListener {
 
     override fun onReply(reply: ReplyAudio) {
         this.reply = reply as StreamedReply
+    }
+
+    override fun onQuiet() {
+        quiet++
     }
 
     override fun onFailed(error: TurnError) {
@@ -227,7 +232,21 @@ class HqTurnBackendTest {
     @Test
     fun `a turn with no words ends in no answer`() {
         val hq = FakeHq(streams = ArrayDeque(listOf(complete())))
-        assertEquals(TurnError.NO_ANSWER, runTurn(hq).error)
+        val heard = runTurn(hq)
+        assertEquals(TurnError.NO_ANSWER, heard.error)
+        assertEquals(0, heard.quiet)
+    }
+
+    @Test
+    fun `a turn HQ ended quiet ends with no reply and no error`() {
+        val quiet: (Int, (ReplyFrame?) -> Boolean) -> Unit = { _, onEvent ->
+            onEvent(ReplyFrame(1, "thinking"))
+            onEvent(ReplyFrame(2, "idle", done = true, spoke = false, quiet = true))
+        }
+        val heard = runTurn(FakeHq(streams = ArrayDeque(listOf(quiet))))
+        assertNull(heard.error)
+        assertNull(heard.reply)
+        assertEquals(1, heard.quiet)
     }
 
     @Test
