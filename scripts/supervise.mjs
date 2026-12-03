@@ -39,6 +39,12 @@
  *   doesn't, the running child stays on its old code and is told ({type:"boot_check_failed"}). A restart after a crash
  *   has no running process left to protect, so it isn't gated. See runBootCheck().
  *
+ * - A restart the child asks for ({type:"request_restart", reason, memory:true}; HQ, when its heap runs short): answered
+ *   with {type:"restart_accepted"}, and it then goes the way a code change does, through the same gates and the same drain.
+ *   If a gate refuses it the child is told ({type:"restart_refused"}), as it is holding turns for this.
+ * - A child about to block its own event loop on purpose ({type:"blocking", ms}, for a heap snapshot) is answered
+ *   {type:"blocking_ok"} and the hang watchdog waits out that time, at most BLOCKING_MAX_MS. Without the answer it doesn't block.
+ *
  * Standalone on purpose: update_outpost copies this one file to outposts, so it can't import a sibling. (Outposts don't
  * pass --boot-check, so they never need scripts/boot-check-brain.mjs.)
  */
@@ -58,7 +64,11 @@ const arg = (k, d) => {
 };
 const entry = arg("entry", "src/index.ts");
 const watch = (arg("watch", "src") || "").split(",").filter(Boolean).map((d) => path.resolve(d));
-const typecheck = arg("typecheck");
+// The HQ machine's own outpost (OUTPOST_LOCAL=1) passes the same gates as HQ, through --local-typecheck and
+// --local-boot-check. A remote outpost ignores them: it may have no tsc or only a slow machine to run it on, its code comes
+// through update_outpost after passing here, and a failing gate there would leave it stuck where nobody is looking.
+const localOutpost = process.env.OUTPOST_LOCAL === "1";
+const typecheck = arg("typecheck") ?? (localOutpost ? arg("local-typecheck") : undefined);
 const root = path.resolve(arg("root", "."));
 const name = arg("name", path.basename(process.cwd()));
 const log = (m) => console.log(`\x1b[36m[supervise:${name}]\x1b[0m ${m}`);
@@ -110,13 +120,16 @@ let lastHeard = 0; // when the child last said anything, or when the wait for it
 let lastResponsive = 0; // when it last really said something: unlike lastHeard, a sleep doesn't move this
 let lastTick = Date.now();
 let hungChild = null; // the process hang detection just killed
+const BLOCKING_MAX_MS = 20 * 60_000;
+let blockedUntil = 0; // the child said it would block its event loop until then
 // Given up after repeated crashes: one attempt per RETRY_MS (or code change), in safe mode, until one stays up.
 const RETRY_MS = Number(process.env.SUPERVISE_RETRY_MS) || 30 * 60_000;
 let safeMode = false;
 let retryTimer = null;
 let safeStableTimer = null;
 // Code that typechecks can still crash: try it in a throwaway child before giving up a working one. Opt-in per supervisor.
-const BOOT_CHECK = argv.includes("--boot-check") && process.env.SUPERVISE_BOOT_CHECK !== "0";
+const OUTPOST_BOOT_CHECK = localOutpost && argv.includes("--local-boot-check");
+const BOOT_CHECK = (argv.includes("--boot-check") || OUTPOST_BOOT_CHECK) && process.env.SUPERVISE_BOOT_CHECK !== "0";
 const BOOT_CHECK_MS = Number(process.env.SUPERVISE_BOOT_CHECK_MS) || 20_000; // how long it must stay up after "ready"
 const BOOT_CHECK_READY_MS = Number(process.env.SUPERVISE_BOOT_CHECK_READY_MS) || 60_000; // boot includes tsx compiling everything
 const BOOT_CHECK_HTTP_MS = 10_000;
@@ -164,6 +177,7 @@ function start(env = {}) {
   clearTimeout(retryTimer);
   clearTimeout(safeStableTimer);
   pingable = false;
+  blockedUntil = 0;
   ready = false;
   busy = false;
   garthBusy = false;
@@ -194,6 +208,16 @@ function start(env = {}) {
       changed = new Set();
       garthChanged = new Set();
       if (pending) maybeRestart(); // a change that arrived while this process was booting
+    } else if (m?.type === "blocking") {
+      const wait = Math.min(BLOCKING_MAX_MS, Math.max(0, Number(m.ms) || 0));
+      blockedUntil = Date.now() + wait;
+      log(`${who} will block for up to ${Math.round(wait / 1000)} s (${m.reason ?? "no reason given"}); the hang watchdog waits`);
+      if (me.connected) me.send({ type: "blocking_ok" }, () => {});
+    } else if (m?.type === "request_restart") {
+      log(`${who} asked for a restart: ${m.reason ?? "no reason given"}`);
+      if (me.connected) me.send({ type: "restart_accepted" }, () => {});
+      pending = { reason: m.reason ?? "it asked", byGarth: pending?.byGarth ?? false, memory: !!m.memory };
+      maybeRestart();
     } else if (m?.type === "safe_mode_left") {
       leftSafeMode(`${who} left safe mode (${m.reason ?? "unknown"})`);
     } else if (m?.type === "busy") {
@@ -253,6 +277,11 @@ function hangTick() {
   }
   const me = child;
   if (!me || !pingable || restarting || stopping || hungChild === me) return;
+  // it said it would: the wait for an answer starts over when that time is up, or as soon as it speaks again
+  if (now < blockedUntil) {
+    lastHeard = now;
+    return;
+  }
   const silent = now - lastHeard;
   if (silent >= HANG_MS) {
     hungChild = me;
@@ -554,7 +583,7 @@ function bootCheckEnv(tmp, port, closedPort, token) {
   const secrets = dir("secrets", 0o700);
   const home = dir("home");
   const bin = dir("bin");
-  copyLiveState(data);
+  if (!OUTPOST_BOOT_CHECK) copyLiveState(data); // an outpost keeps no state of HQ's
   // through a wrapper, since a shebang would need `node` on the PATH, and the directory node lives in often holds claude and codex too
   const stub = path.join(path.dirname(fileURLToPath(import.meta.url)), "boot-check-brain.mjs");
   if (!fs.existsSync(stub)) throw new Error(`${stub} is missing`);
@@ -577,6 +606,8 @@ function bootCheckEnv(tmp, port, closedPort, token) {
     HQ_EMBED_OUTPOST: "0",
     HQ_DEV_UI_PORT: String(closedPort), // found free, left closed: nothing is proxied to the real Vite server
     OUTPOST_ID_FILE: path.join(tmp, "outpost-id"),
+    // a throwaway outpost dials nothing real, and its temp $HOME and id mean no agent records of any real outpost: it never sweeps them
+    ...(OUTPOST_BOOT_CHECK ? { HQ_URL: `ws://127.0.0.1:${closedPort}/ws/outpost` } : {}),
     GARTH_BRAIN: "claude-code",
     GARTH_CLAUDE_BIN: path.join(bin, "claude"),
     GARTH_CODEX_BIN: path.join(bin, "codex"),
@@ -633,7 +664,8 @@ function watchBootCheck(check, env, port) {
       readyAt = Date.now();
       clearTimeout(timer);
       timer = setTimeout(async () => {
-        const why = await bootCheckProbe(port, check.token);
+        // an outpost serves nothing to ask: having stayed up is the test
+        const why = OUTPOST_BOOT_CHECK ? null : await bootCheckProbe(port, check.token);
         done(why ? fail(why) : { outcome: "passed" });
       }, BOOT_CHECK_MS);
     });
@@ -764,7 +796,12 @@ function defer(why) {
 
 /** Put a restart back in line, merged with any change that arrived meanwhile. */
 function requeue(p) {
-  pending = pending ? { reason: pending.reason, byGarth: pending.byGarth || p.byGarth } : p;
+  pending = pending ? { reason: pending.reason, byGarth: pending.byGarth || p.byGarth, memory: pending.memory || p.memory } : p;
+}
+
+/** The child is holding its turns for a restart it asked for, and has to hear that it isn't coming. */
+function refuseRequested(p, reason) {
+  if (p.memory) child?.send?.({ type: "restart_refused", reason }, () => {});
 }
 
 /** Ask the child to hold new work, finish what it's doing and save: "drained", "not_now", "timeout" or "exited". */
@@ -810,6 +847,7 @@ async function maybeRestart() {
       typecheckFailing = !tc.ok;
       if (!tc.ok) {
         log("typecheck failed; keeping the running process on its current code");
+        refuseRequested(p, "the code on disk failed its typecheck");
         // G.A.R.T.H. is told every time, since it has to fix its own edits; otherwise, now and then
         if (p.byGarth || Date.now() - typecheckNoticed >= TYPECHECK_NOTICE_MS) {
           typecheckNoticed = Date.now();
@@ -840,7 +878,10 @@ async function maybeRestart() {
         return;
       }
       bootCheckFailing = check.outcome !== "passed";
-      if (bootCheckFailing) return bootCheckRejected(check, p);
+      if (bootCheckFailing) {
+        refuseRequested(p, "the code on disk failed a trial boot");
+        return bootCheckRejected(check, p);
+      }
       checkedGen = gen;
       bootCheckNoticed = 0;
       if (pending) return requeue(p);
@@ -904,7 +945,7 @@ for (const dir of watch) {
       const byGarth = garthChanged.size > 0 || abortedByGarth;
       abortedByGarth = false;
       bootCheckSettling = false;
-      pending = { reason: byGarth ? "code changed by G.A.R.T.H." : "code changed", byGarth };
+      pending = { reason: byGarth ? "code changed by G.A.R.T.H." : "code changed", byGarth, memory: pending?.memory };
       crashes = 0;
       maybeRestart();
     }, typecheckFailing || bootCheckFailing || bootCheckSettling ? TYPECHECK_SETTLE_MS : 400);

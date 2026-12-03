@@ -5,3 +5,5 @@ data/
 *.log
 .DS_Store
 .hq-deploy/
+__pycache__/
+*.pyc
