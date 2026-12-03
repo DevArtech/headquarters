@@ -40,23 +40,25 @@ export const CREDENTIAL_USES: readonly CredentialUse[] = ["makerworld", "gmail",
 export const MAKERWORLD_HOSTS = ["api.bambulab.com", "bambulab.com", "makerworld.com"];
 /** "gmail": the operator's Gmail address and a Google app password, which only HQ's read-only IMAP reader (gmail.ts) opens. */
 export const GMAIL_HOSTS = ["imap.gmail.com"];
+/** The lab's tailnet DNS suffix (HQ_TAILNET in .env, e.g. mytailnet.ts.net): the full tailnet names of the lab's services are built from it. */
+export const TAILNET = process.env.HQ_TAILNET || "tailnet-example.ts.net";
 /**
  * "paperless": the API token of the Paperless-ngx user "garth" (the username), which only HQ's Paperless client (paperless.ts) sends,
  * and only to these hosts: the lab's tailnet name, short and in full.
  */
-export const PAPERLESS_HOSTS = ["paperless", "paperless.tailnet-example.ts.net"];
+export const PAPERLESS_HOSTS = ["paperless", `paperless.${TAILNET}`];
 /**
  * "jellyfin": a Jellyfin API key made for Headquarters (docs/jellyfin.md); the username is the operator's Jellyfin user id (32 hex
  * digits), whose sessions HQ may control. Only HQ's Jellyfin client (jellyfin.ts) sends it, and only to these hosts: the public name
  * and the tailnet's, in case the lab publishes one.
  */
-export const JELLYFIN_HOSTS = ["jellyfin.artzima.dev", "jellyfin", "jellyfin.tailnet-example.ts.net"];
+export const JELLYFIN_HOSTS = ["jellyfin.artzima.dev", "jellyfin", `jellyfin.${TAILNET}`];
 /**
  * "budgeteer" and "budgeteer-write": the operator's Budgeteer API tokens, a Read one and a Read-and-write one (docs/budgeteer.md), which
  * only HQ's Budgeteer client (budgeteer.ts) sends, in the Authorization header, and only to these hosts: the lab's tailnet name, short and
  * in full. scripts/budgeteer-setup.sh saves them; the username is just "garth".
  */
-export const BUDGETEER_HOSTS = ["budgeteer", "budgeteer.tailnet-example.ts.net"];
+export const BUDGETEER_HOSTS = ["budgeteer", `budgeteer.${TAILNET}`];
 /** A Budgeteer API token: bgt_ and 43 base64url characters. */
 const BUDGETEER_TOKEN = /^bgt_[A-Za-z0-9_-]{43}$/;
 /** A Jellyfin API key and a Jellyfin user id: 32 hex digits each. */

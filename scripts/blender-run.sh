@@ -9,7 +9,8 @@
 set -uo pipefail
 
 EXE="${BLENDER_EXE:-/mnt/f/SteamLibrary/steamapps/common/Blender/blender.exe}"
-JOBS="${BLENDER_JOBS_DIR:-/mnt/c/Users/operator/Documents/HQ-Blender}"
+WINUSER="${WINDOWS_USER:-$(/mnt/c/Windows/System32/cmd.exe /c "echo %USERNAME%" 2>/dev/null | tr -d '\r\n')}"
+JOBS="${BLENDER_JOBS_DIR:-/mnt/c/Users/$WINUSER/Documents/HQ-Blender}"
 LIMIT="${BLENDER_TIMEOUT:-600}"
 MIN_MAJOR=5
 

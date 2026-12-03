@@ -44,7 +44,7 @@ const REFUSED_GAP_MS = 6 * 60 * 60_000;
 /** A check-driven sign-in (one that may email a code) at most this often, across restarts. */
 const AUTO_SIGNIN_GAP_MS = 12 * 60 * 60_000;
 
-export const FALLBACK_HINT = "Fallback: the operator can click Download 3MF on the model's page in his browser, and then take the newest .3mf from /mnt/c/Users/operator/Downloads.";
+export const FALLBACK_HINT = "Fallback: the operator can click Download 3MF on the model's page in his browser, and then take the newest .3mf from his Windows Downloads folder (/mnt/c/Users/*/Downloads).";
 
 export const downloadsDir = () => process.env.HQ_MAKERWORLD_DIR?.trim() || path.join(os.homedir(), ".local/share/hq-exp/printer/downloads");
 /** The token file the Python pipeline used before this, imported once and then removed. */

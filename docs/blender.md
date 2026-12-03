@@ -6,7 +6,7 @@ Blender runs on Windows and is reached from WSL. It works only on `hq-local`, no
 scripts/blender-run.sh <job-name> <script.py> [args...]
 ```
 
-Run it from the repo root. Each run gets a new folder under `C:\Users\operator\Documents\HQ-Blender` (`/mnt/c/Users/operator/Documents/HQ-Blender` in WSL), holding `job.py`, `job.log` and whatever the script saves. The script's own arguments follow `--` in `sys.argv`. The default time limit is 600 seconds; set `BLENDER_TIMEOUT` for longer. Exit codes: 0 ok, 1 script failed, 2 bad usage or setup, 124 timed out.
+Run it from the repo root. Each run gets a new folder under `C:\Users\<you>\Documents\HQ-Blender` (`/mnt/c/Users/<you>/Documents/HQ-Blender` in WSL), holding `job.py`, `job.log` and whatever the script saves. The script's own arguments follow `--` in `sys.argv`. The default time limit is 600 seconds; set `BLENDER_TIMEOUT` for longer. Exit codes: 0 ok, 1 script failed, 2 bad usage or setup, 124 timed out.
 
 A dispatched task needs `allowedTools: ["Bash(scripts/blender-run.sh:*)"]`, and an instruction to read this file.
 

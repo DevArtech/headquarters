@@ -17,8 +17,8 @@ import { installToolBrain } from "../canvas-rig.ts";
 import { Sandbox, freePort, repoRoot, sleep, waitFor } from "../helpers.ts";
 
 const EDGE = "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
-const WIN_TEMP = "C:\\Users\\operator\\AppData\\Local\\Temp";
-const WSL_TEMP = "/mnt/c/Users/operator/AppData/Local/Temp";
+const WIN_TEMP = `C:\\Users\\${process.env.WINDOWS_USER ?? "operator"}\\AppData\\Local\\Temp`;
+const WSL_TEMP = `/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp`;
 const POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const WATCH = `window.__errors = []; addEventListener("error", (e) => window.__errors.push(e.message)); addEventListener("unhandledrejection", (e) => window.__errors.push(String(e.reason)));`;
 /** Stays up and says nothing but heartbeats, so the screen beside the log waits for its first frame. */

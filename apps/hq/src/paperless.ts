@@ -3,7 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { readAttachment, saveAttachment, type SavedAttachment } from "./attachments.js";
-import { PAPERLESS_HOSTS, hasLoginFor, openLoginFor } from "./credentials.js";
+import { PAPERLESS_HOSTS, TAILNET, hasLoginFor, openLoginFor } from "./credentials.js";
 import { sniffImage } from "./canvas.js";
 
 /**
@@ -21,7 +21,7 @@ import { sniffImage } from "./canvas.js";
  * beyond what a tool hands G.A.R.T.H., marked untrusted.
  */
 
-export const PAPERLESS_URL = "http://paperless.tailnet-example.ts.net";
+export const PAPERLESS_URL = `http://paperless.${TAILNET}`;
 export const PAPERLESS_HOST_HEADER = "paperless";
 /** Paperless's REST API version this client speaks (3.x serves 9 and 10). */
 const API_VERSION = "10";

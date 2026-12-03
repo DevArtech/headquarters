@@ -25,7 +25,7 @@ for (const step of steps) {
 }
 await sleep(2.5);
 const name = `credtest-step-${process.pid}.png`;
-ctl("-Op", "screenshot", "-Path", `C:\\Users\\operator\\AppData\\Local\\Temp\\${name}`);
-fs.copyFileSync(`/mnt/c/Users/operator/AppData/Local/Temp/${name}`, png);
-fs.rmSync(`/mnt/c/Users/operator/AppData/Local/Temp/${name}`, { force: true });
+ctl("-Op", "screenshot", "-Path", `C:\\Users\\${process.env.WINDOWS_USER ?? "operator"}\\AppData\\Local\\Temp\\${name}`);
+fs.copyFileSync(`/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp/${name}`, png);
+fs.rmSync(`/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp/${name}`, { force: true });
 console.log(ps("-File", `${here}\\guest-try.ps1`, "-Session", session, "-File", `${here}\\guest-shells.ps1`).trim());

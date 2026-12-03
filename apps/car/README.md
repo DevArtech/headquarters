@@ -14,7 +14,7 @@ This is a standalone Gradle project. It has no `package.json`, so the pnpm works
 
 The launcher icon opens Headquarters' web app in a Trusted Web Activity (`GarthWebActivity`, Android Browser Helper), in Chrome, so it can replace the Chrome-installed copy. It uses Chrome's login cookie and service worker. It also starts `CarLinkService` and asks once for notifications, as the pairing screen does. **Long-press the icon and choose Pair car** for the pairing screen; a pairing link still opens it directly.
 
-To drop the address bar, Chrome checks `/.well-known/assetlinks.json` from the phone, which needs Tailscale on for the first check. Set `HQ_ANDROID_FINGERPRINTS` on HQ to the **app signing** certificate's SHA-256 from **Play Console → Test and release → App integrity** (Play re-signs builds) and, for a build you signed yourself, the upload certificate's. If it fails, the app still works, as a Custom Tab with an address bar. If HQ's name changes, change `hqHost` in `app/build.gradle.kts` and rebuild.
+To drop the address bar, Chrome checks `/.well-known/assetlinks.json` from the phone, which needs Tailscale on for the first check. Set `HQ_ANDROID_FINGERPRINTS` on HQ to the **app signing** certificate's SHA-256 from **Play Console → Test and release → App integrity** (Play re-signs builds) and, for a build you signed yourself, the upload certificate's. If it fails, the app still works, as a Custom Tab with an address bar. If HQ's name changes, set `hqHost` in `~/.gradle/gradle.properties` (or pass `-PhqHost=...`) and rebuild; the default in `app/build.gradle.kts` is only a placeholder.
 
 **None of this has been tried on a phone.**
 

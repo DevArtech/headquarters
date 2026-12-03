@@ -14,7 +14,7 @@ android {
         versionCode = 24
         versionName = "0.1.23"
         // Headquarters' web app, opened by the launcher icon. The app's asset link is checked against this host.
-        manifestPlaceholders["hqHost"] = "hq-machine.tailnet-example.ts.net"
+        manifestPlaceholders["hqHost"] = (project.findProperty("hqHost") as String?) ?: "hq.tailnet-example.ts.net" // set hqHost in ~/.gradle/gradle.properties, or pass -PhqHost=
     }
 
     compileOptions {

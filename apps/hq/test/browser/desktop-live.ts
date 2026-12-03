@@ -19,8 +19,8 @@ import { installToolBrain, loginCookie } from "../canvas-rig.ts";
 import { Sandbox, freePort, repoRoot, sleep, waitFor } from "../helpers.ts";
 
 const EDGE = "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
-const WIN_TEMP = "C:\\Users\\operator\\AppData\\Local\\Temp";
-const WSL_TEMP = "/mnt/c/Users/operator/AppData/Local/Temp";
+const WIN_TEMP = `C:\\Users\\${process.env.WINDOWS_USER ?? "operator"}\\AppData\\Local\\Temp`;
+const WSL_TEMP = `/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp`;
 const POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const session = process.argv[2] ?? "viewtest";
 const shot = process.argv[3] ?? "/tmp/desktop-canvas.png";

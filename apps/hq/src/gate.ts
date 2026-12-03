@@ -10,7 +10,8 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 
-export const GATE_NAME = "Example Gate";
+/** The name of the gate button on MyQ's screen: GARTH_GATE_NAME in .env (the default is only a placeholder). */
+export const GATE_NAME = process.env.GARTH_GATE_NAME || "Example Gate";
 const PACKAGE = "com.chamberlain.myq.community";
 /** Android Studio's place on a Mac. Elsewhere, the PATH: a service under WSL hasn't Windows' on it, so it needs HQ_ADB. */
 export const defaultAdb = (platform: string = process.platform, home = os.homedir()) => (platform === "darwin" ? path.join(home, "Library/Android/sdk/platform-tools/adb") : "adb");

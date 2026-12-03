@@ -1,3 +1,4 @@
+import "./env-boot.js";
 import { watchGate } from "./gate.js";
 import os from "node:os";
 import path from "node:path";

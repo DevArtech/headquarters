@@ -290,7 +290,7 @@ test("no session and no login: a clear one-liner, with the browser fallback", as
   const r = rig({ dir, login: false, routes: [designRoute] });
   await assert.rejects(r.mw.download({ modelId: 2402428 }), (e: Error) => {
     const line = errorLine(e);
-    return line.startsWith("no MakerWorld login saved: add it in Settings → Credentials") && line.includes("/mnt/c/Users/operator/Downloads") && !line.includes("\n");
+    return line.startsWith("no MakerWorld login saved: add it in Settings → Credentials") && line.includes("Windows Downloads folder") && !line.includes("\n");
   });
 });
 

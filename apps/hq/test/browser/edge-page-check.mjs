@@ -7,7 +7,7 @@ import fs from "node:fs";
 const url = process.argv[2] ?? "http://localhost:5180/";
 const ms = Number(process.argv[3] ?? 8000);
 const profile = `hq-page-check-${crypto.randomBytes(6).toString("hex")}`;
-const edge = spawn("/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions", "--enable-logging=stderr", "--v=0", `--virtual-time-budget=${ms}`, "--dump-dom", `--user-data-dir=C:\\Users\\operator\\AppData\\Local\\Temp\\${profile}`, url], { cwd: "/mnt/c/Users/operator/AppData/Local/Temp", stdio: ["ignore", "pipe", "pipe"] });
+const edge = spawn("/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions", "--enable-logging=stderr", "--v=0", `--virtual-time-budget=${ms}`, "--dump-dom", `--user-data-dir=C:\\Users\\operator\\AppData\\Local\\Temp\\${profile}`, url], { cwd: `/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp`, stdio: ["ignore", "pipe", "pipe"] });
 let out = "", err = "";
 edge.stdout.on("data", (d) => (out += d));
 edge.stderr.on("data", (d) => (err += d));
@@ -22,7 +22,7 @@ console.log(`root has content: ${/<div id="root">\s*<\S/.test(out)}`);
 console.log(`Uncaught errors: ${uncaught.length}`);
 await new Promise((r) => setTimeout(r, 3000));
 try {
-  fs.rmSync(`/mnt/c/Users/operator/AppData/Local/Temp/${profile}`, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+  fs.rmSync(`/mnt/c/Users/${process.env.WINDOWS_USER ?? "operator"}/AppData/Local/Temp/${profile}`, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
 } catch {
   console.log(`left a throwaway profile behind: ${profile}`);
 }
