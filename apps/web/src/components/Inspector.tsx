@@ -86,6 +86,14 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
   const [reply, setReply] = useState("");
   const events = useTaskEvents(t);
   const select = useStore((s) => s.select);
+  // asked to show one event (a line of the 3D graph's run memory): the events round it, that one marked and in view
+  const jumpTs = useStore((s) => (s.inspectAt?.taskId === t.id ? s.inspectAt.ts : null));
+  const jumpAt = jumpTs === null ? -1 : events.findIndex((e) => e.ts === jumpTs);
+  const from = jumpAt >= 0 && jumpAt < events.length - 60 ? Math.max(0, jumpAt - 10) : Math.max(0, events.length - 60);
+  const shownEvents = events.slice(from, Math.max(from + 60, jumpAt + 1));
+  useEffect(() => {
+    if (jumpAt >= 0) document.querySelector(".inspector .ev.jump")?.scrollIntoView({ block: "center" });
+  }, [jumpAt, jumpTs]);
   // its lineage: the tasks it came from (none: G.A.R.T.H. started it), and the tasks it led to
   const parents = parentIdsOf(t).flatMap((id) => all.find((x) => x.id === id) ?? []);
   const children = all.filter((x) => parentIdsOf(x).includes(t.id));
@@ -93,7 +101,10 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
   return (
     <div className="inspector">
       <div className="h">{t.title}</div>
-      <Row k="status" v={t.status === "reconnecting" ? "reconnecting — HQ restarted; waiting for its outpost" : t.status} />
+      <Row k="status" v={t.status === "reconnecting" ? "reconnecting — HQ restarted; waiting for its outpost" : t.status === "failed" && t.usageLimit ? "failed — usage limit" : t.status} />
+      {t.status === "failed" && t.usageLimit && (
+        <Row k="limit" v={`${t.usageLimit.service === "claude" ? "Claude" : "Codex"} ${t.usageLimit.window ?? "usage"} limit; resets ${t.usageLimit.estimated ? "≈ " : ""}${new Date(t.usageLimit.resetsAt).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}, then G.A.R.T.H. resumes it`} />
+      )}
       <Row k="cloud" v={t.topic ?? "—"} />
       <Row k="where" v={`${t.harness} · ${t.lane}`} />
       <Row k="cwd" v={t.cwd ?? "~"} />
@@ -109,11 +120,17 @@ function TaskView({ t, all }: { t: Task; all: Task[] }) {
       </div>
       <pre>{t.instruction}</pre>
       {t.result && <><div className="row"><span>result</span></div><pre>{t.result}</pre></>}
-      {t.error && <><div className="row"><span>error</span></div><pre style={{ color: "var(--red)" }}>{t.error}</pre></>}
+      {t.error && <><div className="row"><span>error</span></div><pre style={{ color: t.usageLimit ? "var(--amber)" : "var(--red)" }}>{t.error}</pre></>}
       <div className="row"><span>events ({Math.max(events.length, t.eventCount ?? 0)})</span></div>
       <div className="events">
-        {events.slice(-60).map((e, i) => (
-          <div key={i} className={`ev ${e.type}`}><span className="k">{e.type}</span>{fmt(e.payload)}</div>
+        {shownEvents.map((e, i) => (
+          <div
+            key={from + i}
+            className={`ev ${e.type}${from + i === jumpAt ? " jump" : ""}`}
+            style={from + i === jumpAt ? { outline: "1px solid var(--cyan)", outlineOffset: 2 } : undefined}
+          >
+            <span className="k">{e.type}</span>{fmt(e.payload)}
+          </div>
         ))}
       </div>
       {active && (

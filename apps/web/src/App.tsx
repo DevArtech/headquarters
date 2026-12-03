@@ -1,15 +1,28 @@
+import { useCanvas } from "./canvas-store";
+import { CanvasLayer } from "./components/Canvas";
+import { CardApprovals } from "./components/CardApprovals";
+import { MakerWorldPrompt } from "./components/MakerWorldPrompt";
 import { Channels } from "./components/Channels";
 import { Command } from "./components/Command";
 import { Inspector } from "./components/Inspector";
 import { SettingsPanel } from "./components/Settings";
 import { Surfaces } from "./components/Surfaces";
-import { useEffect, useState } from "react";
-import { Graph } from "./graph/Graph";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { GraphView } from "./graph/GraphSwitch";
+import { LITE } from "./lite";
+import { LiteStage } from "./components/LiteStage";
+import { FullscreenButton } from "./components/FullscreenButton";
 import { useStore } from "./store";
+import { useXrMode } from "./xr/mode";
+
+/** VR / mixed reality (Settings → Display): its button and scene load only once that's on. */
+const XrEntry = lazy(() => import("./xr/XrEntry"));
 
 export function App() {
   const { selected, select } = useStore();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const canvasOpen = useCanvas((s) => !!s.manifest);
+  const xrOn = useXrMode((s) => s.on);
   const inspecting = !!selected && selected.kind !== "hq";
   const showSettings = settingsOpen && !inspecting; // a selected node's inspector takes the panel
   useEffect(() => {
@@ -18,9 +31,13 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   return (
-    <div className="stage">
-      <Graph />
+    <div className={`stage ${canvasOpen ? "canvas-open" : ""}`}>
+      <CardApprovals />
+      <MakerWorldPrompt />
+      {LITE ? <LiteStage /> : <GraphView />}
+      <CanvasLayer />
       <Channels />
+      {!showSettings && !(selected && selected.kind !== "hq") && <FullscreenButton />}{/* hidden while a drawer covers that corner */}
       {!inspecting && (
       <button
         className={`gear ${showSettings ? "on" : ""}`}
@@ -36,6 +53,11 @@ export function App() {
           />
         </svg>
       </button>
+      )}
+      {xrOn && (
+        <Suspense fallback={null}>
+          <XrEntry />
+        </Suspense>
       )}
       <Surfaces />
       <Command />

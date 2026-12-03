@@ -1,24 +1,20 @@
-import { getStraightPath, type EdgeProps } from "@xyflow/react";
+import type { EdgeProps } from "@xyflow/react";
 import { useState, type CSSProperties } from "react";
 import type { ConduitEdge } from "./layout";
 import { BAND_LENGTH, useReach, type ReachHop } from "./reach";
+import { conduitLine } from "./rules";
 
 /**
  * Straight conduit between node centres. Active conduits carry pulses both ways: dispatch out, results back.
  * Any conduit carries a band of purple out along it when G.A.R.T.H. reads from something down it.
  */
-export function ConduitEdgeView({ id, sourceX, sourceY, targetX, targetY, data }: EdgeProps<ConduitEdge>) {
+export function ConduitEdgeView({ id, source, target, sourceX, sourceY, targetX, targetY, data }: EdgeProps<ConduitEdge>) {
   const reaching = useReach((s) => s.hops[id]);
-  const trim = data?.trimStart ?? 0;
-  const trimEnd = data?.trimEnd ?? 0;
-  const len = Math.hypot(targetX - sourceX, targetY - sourceY) || 1;
-  const ux = (targetX - sourceX) / len, uy = (targetY - sourceY) / len;
-  const x0 = sourceX + ux * trim, y0 = sourceY + uy * trim, x1 = targetX - ux * trimEnd, y1 = targetY - uy * trimEnd;
-  const [path] = getStraightPath({ sourceX: x0, sourceY: y0, targetX: x1, targetY: y1 });
-  const run = Math.max(0, len - trim - trimEnd);
+  const { a: { x: x0, y: y0 }, ux, uy, run, path } = conduitLine(sourceX, sourceY, targetX, targetY, data?.trimStart ?? 0, data?.trimEnd ?? 0);
   const kind = data?.kind ?? "link";
   return (
-    <g className={`conduit ${kind} ${data?.active ? "active" : ""}`}>
+    // the data attributes are for drift.ts, which moves this <g> with the two nodes
+    <g className={`conduit ${kind} ${data?.active ? "active" : ""}`} style={data?.colour ? ({ "--xc": data.colour } as CSSProperties) : undefined} data-source={source} data-target={target} data-sx={sourceX} data-sy={sourceY} data-tx={targetX} data-ty={targetY}>
       <path d={path} className="conduit-glow" />
       <path d={path} className="conduit-core" />
       {data?.active && (

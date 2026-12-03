@@ -14,7 +14,8 @@ function want3d() {
 }
 
 /** G.A.R.T.H.'s core: the 3D WebGL version, falling back to the 2D canvas version. */
-export const Orb = memo(function Orb({ state, size = 360 }: { state: string; size?: number }) {
+/** `full`: always at full frame rate, even while a canvas is open (the corner orb, which is all that shows then). */
+export const Orb = memo(function Orb({ state, size = 360, full }: { state: string; size?: number; full?: boolean }) {
   const [mode, setMode] = useState(() => (want3d() ? "3d" : "2d"));
-  return mode === "3d" ? <Orb3D state={state} size={size} onFail={() => setMode("2d")} /> : <Orb2D state={state} size={size} />;
+  return mode === "3d" ? <Orb3D state={state} size={size} full={full} onFail={() => setMode("2d")} /> : <Orb2D state={state} size={size} full={full} />;
 });

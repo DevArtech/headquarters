@@ -35,6 +35,16 @@ export function laneTo(edges: Array<{ id: string; source: string; target: string
   return lane;
 }
 
+/**
+ * The lane to show a read along: by the lines actually drawn, if they reach it. If they don't, it runs by the hidden ones
+ * too: a hidden line isn't on the page, so its hop draws nothing, and the band carries on from the next line in time, or
+ * shows at once if the line is revealed while it's on its way.
+ */
+export function laneOverDrawn(edges: Array<{ id: string; source: string; target: string; hidden?: boolean }>, at: Map<string, Pt>, targetId: string) {
+  const drawn = laneTo(edges.filter((e) => !e.hidden), at, targetId);
+  return drawn.length ? drawn : laneTo(edges, at, targetId);
+}
+
 let nextKey = 0;
 
 /** Sends one pulse down these conduits: each one's head enters as the last one's reaches the end, so the band flows on across the joins. */

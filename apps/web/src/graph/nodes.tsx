@@ -2,7 +2,10 @@ import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { BRAIN_NAME, type TaskStatus } from "@hq/protocol";
 import { Orb } from "../components/Orb";
 import { activeChannelOf, useStore } from "../store";
-import type { AgentNode, CloudNode, HqNode, OutpostNode, TaskNode } from "./layout";
+import type { CSSProperties } from "react";
+import { expertLine } from "./experts";
+import type { AgentNode, CloudNode, ExpertNode, HqNode, OutpostNode, TaskNode } from "./layout";
+import { useUsagePointer } from "./UsageDetails";
 
 const CENTER = { top: "50%", left: "50%", transform: "translate(-50%, -50%)" };
 const handles = (
@@ -17,6 +20,7 @@ const GARTH_STATE: Record<string, string> = {
   thinking: "routing",
   speaking: "transmitting",
   alert: "awaiting your call",
+  offline: "HQ unreachable, reconnecting",
 };
 
 const TASK_STATE: Record<TaskStatus, string> = {
@@ -35,12 +39,17 @@ export function HqNodeView({ data }: NodeProps<HqNode>) {
   const voice = useStore((s) => s.voiceSpeaking);
   const chState = useStore((s) => activeChannelOf(s)?.state ?? "idle");
   const pending = useStore((s) => s.state?.notifications.some((n) => n.decision && !n.decision.answer) ?? false);
+  const connected = useStore((s) => s.connected);
+  const offline = useStore((s) => s.offline);
   const base = pending ? "alert" : chState;
-  const state = voice && base !== "alert" ? "speaking" : base;
+  // without HQ the channel state is only the last one heard: a turn cut off by HQ going down would show as running forever
+  const state = offline ? "offline" : !connected ? "idle" : voice && base !== "alert" ? "speaking" : base;
+  const usage = useUsagePointer();
   return (
-    <div className={`hub ${state}`}>
+    <div className={`hub ${state}`} {...usage.handlers}>
       {handles}
       <Orb state={state} size={360} />
+      {usage.popup}
       <div className="hub-label">
         <b>G.A.R.T.H.</b>
         <span>{GARTH_STATE[state] ?? state}</span>
@@ -53,7 +62,7 @@ export function HqNodeView({ data }: NodeProps<HqNode>) {
 /** The harness the active channel thinks with, on the HQ machine's status light; click to inspect the machine. */
 function HomeLine({ outpost }: { outpost: HqNode["data"]["outpost"] }) {
   const select = useStore((s) => s.select);
-  const connected = useStore((s) => s.connected);
+  const offline = useStore((s) => s.offline);
   const brain = useStore((s) => activeChannelOf(s)?.brain);
   const model = useStore((s) => activeChannelOf(s)?.model);
   if (!brain) return null;
@@ -68,7 +77,7 @@ function HomeLine({ outpost }: { outpost: HqNode["data"]["outpost"] }) {
         if (outpost) select({ kind: "outpost", id: outpost.id });
       }}
     >
-      <i className={`led ${outpost?.status ?? (connected ? "online" : "offline")}`} style={{ marginRight: 7, verticalAlign: 1 }} />
+      <i className={`led ${outpost?.status ?? (offline ? "offline" : "online")}`} style={{ marginRight: 7, verticalAlign: 1 }} />
       {BRAIN_NAME[brain]}
       {model && ` · ${model}`}
     </span>
@@ -101,13 +110,16 @@ export function OutpostNodeView({ data }: NodeProps<OutpostNode>) {
         <polygon points={HEX} className="op-load" pathLength={1} strokeDasharray={`${load} 1`} />
       </svg>
       <i className={`led ${rejected ? "rejected" : o.status}`} />
-      <div className="op-label">
+      <div className="op-label" style={data.label && placedAt(data.label)}>
         <b>{o.name.replace(".local", "")}</b>
         <span>{warning ?? [kind, ...harnesses].join(" · ")}</span>
       </div>
     </div>
   );
 }
+
+/** A label centred at this offset from its node's centre: where the layout found it clear of every line. */
+const placedAt = (p: { x: number; y: number }) => ({ left: `calc(50% + ${p.x}px)`, top: `calc(50% + ${p.y}px)`, transform: "translate(-50%, -50%)" });
 
 /** A point-up hexagon around the centre, its outline starting at the top. */
 const HEX = [0, 1, 2, 3, 4, 5].map((i) => {
@@ -120,7 +132,7 @@ const HEX = [0, 1, 2, 3, 4, 5].map((i) => {
  * its points spread out and are named.
  */
 export function CloudNodeView({ data }: NodeProps<CloudNode>) {
-  const { cloud, open, outline, half, top, bottom } = data;
+  const { cloud, open, outline, half, top, bottom, labelAt } = data;
   const setCloud = useStore((s) => s.setCloud);
   const count = (st: TaskStatus) => cloud.tasks.filter((t) => t.status === st).length;
   const running = count("running") + count("queued") + count("reconnecting");
@@ -139,7 +151,7 @@ export function CloudNodeView({ data }: NodeProps<CloudNode>) {
       <svg viewBox={`${-half} ${-half} ${half * 2} ${half * 2}`} width={half * 2} height={half * 2}>
         <path d={outline} className="cloud-outline">{!open && <title>{`${cloud.name}: click to open`}</title>}</path>
       </svg>
-      <div className="cloud-label" style={open ? { bottom: half - top + 8 } : { top: half + bottom + 6 }}>
+      <div className="cloud-label" style={labelAt ? placedAt(labelAt) : open ? { bottom: half - top + 8 } : { top: half + bottom + 6 }}>
         <b>{cloud.name}</b>
         <span>{stats}</span>
         {open && <button className="nodrag nopan" onClick={(e) => (e.stopPropagation(), setCloud(null))}>close ×</button>}
@@ -150,12 +162,12 @@ export function CloudNodeView({ data }: NodeProps<CloudNode>) {
 
 /** One task: a point coloured by its status, named once its cloud is open. */
 export function TaskNodeView({ data }: NodeProps<TaskNode>) {
-  const { task: t, open, dot } = data;
+  const { task: t, open, dot, label } = data;
   return (
     <div className={`tp ${t.status} ${t.lane} ${open ? "open" : ""}`} style={{ width: dot * 2, height: dot * 2 }} title={`${t.title} — ${TASK_STATE[t.status]}`}>
       {handles}
       {t.status === "running" && <i className="halo" />}
-      {open && <span>{t.title.length > 24 ? t.title.slice(0, 23) + "…" : t.title}</span>}
+      {open && <span className={label?.tucked ? "tucked" : undefined} style={label && placedAt(label)}>{label?.text ?? (t.title.length > 24 ? t.title.slice(0, 23) + "…" : t.title)}</span>}
     </div>
   );
 }
@@ -176,4 +188,19 @@ export function AgentNodeView({ data }: NodeProps<AgentNode>) {
   );
 }
 
-export const nodeTypes = { hq: HqNodeView, outpost: OutpostNodeView, agent: AgentNodeView, task: TaskNodeView, cloud: CloudNodeView };
+/** An Expert: a small orb in its own hue, breathing while a task uses it; click it for its card. */
+export function ExpertNodeView({ data }: NodeProps<ExpertNode>) {
+  const { expert: e, live, glow, colour, tilt } = data;
+  return (
+    <div
+      className={`xp ${live ? "live" : ""} ${e.state}`}
+      style={{ "--c": colour, "--glow": 0.25 + 0.75 * glow, "--tilt": `${tilt}deg` } as CSSProperties}
+      title={`${e.name}: ${expertLine(e, live)}`}
+    >
+      {handles}
+      <span>{e.name.replace(/\s+expert$/i, "")}</span>
+    </div>
+  );
+}
+
+export const nodeTypes = { hq: HqNodeView, outpost: OutpostNodeView, agent: AgentNodeView, task: TaskNodeView, cloud: CloudNodeView, expert: ExpertNodeView };

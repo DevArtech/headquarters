@@ -8,6 +8,7 @@ import { activeChannelOf, post, useStore } from "../store";
  */
 export function Channels() {
   const connected = useStore((s) => s.connected);
+  const offline = useStore((s) => s.offline);
   const channel = useStore(activeChannelOf);
   const setChannel = useStore((s) => s.setChannel);
   const channels = useStore((s) => s.state?.garth.channels) ?? [];
@@ -37,9 +38,9 @@ export function Channels() {
   return (
     <div className="corner" ref={ref}>
       <button className={`chan-chip ${open ? "on" : ""}`} onClick={() => setOpen((o) => !o)} title={connected ? "Channels" : "Channels (HQ disconnected)"}>
-        <i className={`led ${connected ? "online" : "offline"}`} />
+        <i className={`led ${offline ? "offline" : "online"}`} />
         <span># {channel?.name ?? "General"}</span>
-        {channel?.state && channel.state !== "idle" && <i className="led running" />}
+        {connected && channel?.state && channel.state !== "idle" && <i className="led running" />}
         <span className="caret">▾</span>
       </button>
       {open && (
@@ -52,7 +53,7 @@ export function Channels() {
                 <div className="chan-head">
                   <span className="chan-name"># {c.name}</span>
                   <span className="chan-brain">{BRAIN_NAME[c.brain]}</span>
-                  {c.state !== "idle" && <i className="led running" />}
+                  {connected && c.state !== "idle" && <i className="led running" />}
                   <span className="time">{ago(c.updatedAt)}</span>
                   {c.id !== "general" && (
                     <button

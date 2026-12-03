@@ -1,10 +1,11 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { keepPagesOnBrokenCode } from "./keep-pages-on-broken-code";
 
 const HQ = process.env.HQ_ORIGIN ?? "http://127.0.0.1:4800";
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [keepPagesOnBrokenCode(), react()],
   server: {
     // other devices reach this through HQ's port (apps/hq/src/api.ts), which proxies to it here
     host: "127.0.0.1",

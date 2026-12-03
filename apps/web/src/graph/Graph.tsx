@@ -3,9 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { onGarthReach, useStore } from "../store";
 import { edgeTypes } from "./edges";
 import { cloudId } from "./clusters";
-import { CLOUD_NODE, layout } from "./layout";
+import { CLOUD_NODE, EXPERT_NODE, layout } from "./layout";
+import { ExpertCard } from "./ExpertCard";
 import { nodeTypes } from "./nodes";
-import { laneTo, sendPulse } from "./reach";
+import { laneOverDrawn, sendPulse } from "./reach";
+import { focusLines } from "./reveal";
+import { startDrift } from "./drift";
 
 export function Graph() {
   const state = useStore((s) => s.state);
@@ -14,6 +17,9 @@ export function Graph() {
   const openCloud = useStore((s) => s.openCloud);
   const setCloud = useStore((s) => s.setCloud);
   const [home, setHome] = useState(0); // bumped to fly back to G.A.R.T.H.
+  // an Expert's card, opened by clicking its orb: its lines to its tasks show while it's open
+  const [expert, setExpert] = useState<string | null>(null);
+  const closeExpert = useCallback(() => setExpert(null), []);
 
   const { nodes, edges } = useMemo(() => (state ? layout(state, openCloud) : { nodes: [], edges: [] }), [state, openCloud]);
   const selId = selected && selected.kind !== "hq" ? selected.id : null;
@@ -24,21 +30,25 @@ export function Graph() {
     for (const c of changes) if (c.type === "dimensions" && c.dimensions) measured.current.set(c.id, c.dimensions);
   }, []);
   const withSel = useMemo(() => nodes.map((n) => ({ ...n, selected: n.id === selId, measured: measured.current.get(n.id) })), [nodes, selId]);
-  // lines stay faint until you're in on them: they touch what's selected, or the open cloud
+  const selTask = selected?.kind === "task" ? selected.id : null;
   const withLit = useMemo(() => {
-    const inFocus = new Set(nodes.filter((n) => n.type === "task" && n.data.open).map((n) => n.id));
-    if (selId) inFocus.add(selId);
-    return edges.map((e) => ({ ...e, className: inFocus.has(e.source) || inFocus.has(e.target) ? "lit" : undefined }));
-  }, [nodes, edges, selId]);
+    const open = new Set(nodes.filter((n) => n.type === "task" && n.data.open).map((n) => n.id));
+    const xp = expert ? EXPERT_NODE + expert : null;
+    const lit = focusLines(edges, { selected: xp ?? selId, selectedTask: selTask, open });
+    return xp ? lit.map((e) => (e.source === xp ? { ...e, hidden: false } : e)) : lit;
+  }, [nodes, edges, selId, selTask, expert]);
 
   // G.A.R.T.H. reading from something sends a pulse down the lanes to it (not to a hidden page, which would only queue them up)
-  const latest = useRef({ nodes, edges });
-  latest.current = { nodes, edges };
+  const latest = useRef({ nodes, edges: withLit });
+  latest.current = { nodes, edges: withLit };
   useEffect(() => onGarthReach((targetId) => {
     if (document.hidden) return;
     const at = new Map(latest.current.nodes.map((n) => [n.id, n.position]));
-    sendPulse(laneTo(latest.current.edges, at, targetId));
+    sendPulse(laneOverDrawn(latest.current.edges, at, targetId));
   }), []);
+
+  const graphRef = useRef<HTMLDivElement>(null);
+  useEffect(() => (graphRef.current ? startDrift(graphRef.current) : undefined), []);
 
   // a task picked from elsewhere (a notification) opens the cloud it lives in
   const selTopic = selected?.kind === "task" ? state?.tasks.find((t) => t.id === selected.id)?.topic : undefined;
@@ -56,6 +66,13 @@ export function Graph() {
   }, [setCloud]);
 
   const onNodeClick = (_: unknown, n: Node) => {
+    if (n.type === "expert") {
+      const id = n.id.slice(EXPERT_NODE.length);
+      select(null); // the inspector would sit where the card goes
+      setExpert((x) => (x === id ? null : id));
+      return;
+    }
+    setExpert(null);
     if (n.type === "hq") {
       select(null);
       document.getElementById("garth-input")?.focus();
@@ -68,7 +85,7 @@ export function Graph() {
   };
 
   return (
-    <div className="graph">
+    <div className="graph" ref={graphRef}>
       <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
         <defs>
           <linearGradient id="reach-band">
@@ -86,7 +103,7 @@ export function Graph() {
         edgeTypes={edgeTypes}
         nodeOrigin={[0.5, 0.5]}
         onNodeClick={onNodeClick}
-        onPaneClick={() => (select(null), setCloud(null))}
+        onPaneClick={() => (select(null), setCloud(null), setExpert(null))}
         nodesDraggable={false}
         nodesConnectable={false}
         minZoom={0.1}
@@ -96,6 +113,7 @@ export function Graph() {
         <Background variant={BackgroundVariant.Dots} gap={34} size={1} color="rgba(99,179,237,0.16)" />
         <AutoFit count={nodes.length} focus={openCloud ? CLOUD_NODE + openCloud : null} home={home} />
       </ReactFlow>
+      {expert && <ExpertCard id={expert} onClose={closeExpert} />}
       <button className="home" title="Back to G.A.R.T.H." onClick={() => (setCloud(null), setHome((h) => h + 1))}>
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
           <circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" strokeWidth="1.3" />
@@ -113,8 +131,8 @@ const HOME_ZOOM = 1;
 
 /**
  * The page opens zoomed in on G.A.R.T.H. After that, re-frame the graph whenever nodes appear or
- * disappear, or close in on a cloud as it opens. A bump of `home` centres G.A.R.T.H. again (the hub
- * sits at the origin).
+ * disappear, or close in on a cloud as it opens. Closing a cloud, or a bump of `home`, centres
+ * G.A.R.T.H. again (the hub sits at the origin).
  */
 function AutoFit({ count, focus, home }: { count: number; focus: string | null; home: number }) {
   const { fitView, setCenter } = useReactFlow();
@@ -128,8 +146,9 @@ function AutoFit({ count, focus, home }: { count: number; focus: string | null; 
       return;
     }
     const changed = count !== last.current.count || focus !== last.current.focus;
+    const cloudClosed = last.current.focus !== null && focus === null;
     last.current = { count, focus };
-    if (home !== lastHome.current) {
+    if (home !== lastHome.current || cloudClosed) {
       lastHome.current = home;
       setCenter(0, 0, { zoom: HOME_ZOOM, duration: 600 });
       return;

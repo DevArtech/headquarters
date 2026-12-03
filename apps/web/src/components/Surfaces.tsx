@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Surface, UiBlock } from "@hq/protocol";
+import { Markdown } from "./Markdown";
 import { activeChannelOf, CLIENT_ID, post, useStore } from "../store";
 
 /**
@@ -9,9 +10,84 @@ import { activeChannelOf, CLIENT_ID, post, useStore } from "../store";
 export function Surfaces() {
   const channel = useStore(activeChannelOf);
   const surfaces = channel?.surfaces ?? [];
-  if (!channel || !surfaces.length) return null;
+  const column = useRef<HTMLDivElement>(null);
+  const shown = !!channel && surfaces.length > 0;
+  // A wheel or trackpad over a panel scrolls it by hand. The column ignores the pointer so the graph behind it stays usable, and
+  // some browsers (Safari on a Mac) then don't scroll a panel at all; this does, the same in every browser.
+  useEffect(() => {
+    const el = column.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return; // a pinch, or a sideways scroll of a wide table: the browser's
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+      const dy = e.deltaY * unit;
+      const body = (e.target as Element | null)?.closest?.(".surface-body") as HTMLElement | null;
+      for (const s of [body, el]) {
+        if (!s) continue;
+        const room = dy > 0 ? s.scrollHeight - s.clientHeight - s.scrollTop : s.scrollTop;
+        if (room > 0.5) {
+          e.preventDefault();
+          s.scrollTop += dy;
+          return;
+        }
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+
+    // A finger, by hand too: the operator's phone wouldn't scroll a panel natively, though a test browser would. A drag past a
+    // few pixels scrolls and is no longer a tap; on release it carries on and slows down, as a native scroll does.
+    let drag: { s: HTMLElement; y: number; t: number; v: number; moved: boolean } | null = null;
+    let coast = 0;
+    const scrollerOf = (t: EventTarget | null) => {
+      const body = (t as Element | null)?.closest?.(".surface-body") as HTMLElement | null;
+      return [body, el].find((s) => s && s.scrollHeight - s.clientHeight > 0.5) ?? null;
+    };
+    const onStart = (e: TouchEvent) => {
+      cancelAnimationFrame(coast);
+      const s = e.touches.length === 1 ? scrollerOf(e.target) : null;
+      drag = s ? { s, y: e.touches[0].clientY, t: performance.now(), v: 0, moved: false } : null;
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!drag || e.touches.length !== 1) return;
+      const y = e.touches[0].clientY, now = performance.now(), dy = drag.y - y;
+      if (!drag.moved && Math.abs(dy) < 6) return; // still a tap
+      drag.moved = true;
+      e.preventDefault();
+      drag.s.scrollTop += dy;
+      drag.v = dy / Math.max(1, now - drag.t);
+      drag.y = y;
+      drag.t = now;
+    };
+    const onEnd = () => {
+      const d = drag;
+      drag = null;
+      if (!d?.moved) return;
+      let v = d.v, last = performance.now();
+      const step = (now: number) => {
+        const dt = now - last;
+        last = now;
+        d.s.scrollTop += v * dt;
+        v *= Math.pow(0.995, dt);
+        if (Math.abs(v) > 0.02) coast = requestAnimationFrame(step);
+      };
+      coast = requestAnimationFrame(step);
+    };
+    el.addEventListener("touchstart", onStart, { passive: true });
+    el.addEventListener("touchmove", onMove, { passive: false });
+    el.addEventListener("touchend", onEnd);
+    el.addEventListener("touchcancel", onEnd);
+    return () => {
+      cancelAnimationFrame(coast);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onStart);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", onEnd);
+      el.removeEventListener("touchcancel", onEnd);
+    };
+  }, [shown]);
+  if (!shown) return null;
   return (
-    <div className="surfaces">
+    <div className="surfaces" ref={column}>
       {surfaces.map((s) => <Panel key={s.id} s={s} channelId={channel.id} />)}
     </div>
   );
@@ -42,12 +118,12 @@ function Block({ b, channelId }: { b: UiBlock; channelId: string }) {
     case "heading":
       return <h3 className="ui-h">{b.text}</h3>;
     case "text":
-      return <p className="ui-text">{inline(b.text)}</p>;
+      return <div className="ui-text"><Markdown text={b.text} /></div>;
     case "callout":
       return (
         <div className={`ui-callout ${b.tone}`}>
           {b.title && <b>{b.title}</b>}
-          <div>{inline(b.text)}</div>
+          <Markdown text={b.text} />
         </div>
       );
     case "stats":
@@ -118,16 +194,132 @@ function Block({ b, channelId }: { b: UiBlock; channelId: string }) {
       return <Actions items={b.items} channelId={channelId} />;
     case "html":
       return <Frame html={b.html} height={b.height} />;
+    case "message":
+      return <Message b={b} />;
+    case "image":
+      return <Image key={b.source} source={b.source} alt={b.alt} />;
+    case "product":
+      return <Product key={b.source} b={b} />;
+    case "lyrics":
+      return <Lyrics b={b} />;
   }
 }
 
-/** **bold** and `code`; everything else is plain text. */
-function inline(text: string): ReactNode {
-  return text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((part, i) =>
-    part.startsWith("**") && part.endsWith("**") && part.length > 4 ? <b key={i}>{part.slice(2, -2)}</b>
-    : part.startsWith("`") && part.endsWith("`") && part.length > 2 ? <code key={i}>{part.slice(1, -1)}</code>
-    : <Fragment key={i}>{part}</Fragment>,
+/**
+ * Karaoke mode's lyrics (apps/hq/src/karaoke.ts): the current line highlighted, with two before and three after, and its
+ * current word, by HQ's ESTIMATED word times, as the car shows them; with linesOnly, the current line alone. Worked out from the anchor by this
+ * page's clock about seven times a second. HQ sends a new anchor only on a change or every 15 s.
+ */
+function Lyrics({ b }: { b: Extract<UiBlock, { type: "lyrics" }> }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!b.synced || !b.anchor.playing) return;
+    const t = setInterval(() => setNow(Date.now()), 150);
+    return () => clearInterval(t);
+  }, [b.synced, b.anchor.playing]);
+  const head = <div className="ui-lyrics-head"><b>{b.title}</b>{b.artist && <span> · {b.artist}</span>}</div>;
+  if (!b.synced || !b.lines.length) {
+    return (
+      <div className="ui-lyrics">
+        {head}
+        {b.lines.map((l, i) => <div key={i} className="line">{l.text || " "}</div>)}
+        {b.note && <div className="note">{b.note}</div>}
+      </div>
+    );
+  }
+  let pos = b.anchor.progressMs + (b.anchor.playing ? Math.max(0, now - b.anchor.atEpochMs) : 0);
+  if (b.durationMs) pos = Math.min(pos, b.durationMs);
+  let at = -1;
+  for (let i = 0; i < b.lines.length && b.lines[i].t <= pos; i++) at = i;
+  // lines only, as the operator can ask: the current line alone, no word highlight, as the car shows it
+  const from = b.linesOnly ? Math.max(0, at) : Math.max(0, at - 2);
+  const to = b.linesOnly ? Math.max(at, 0) + 1 : Math.max(at, 0) + 4;
+  return (
+    <div className="ui-lyrics">
+      {head}
+      {b.lines.slice(from, to).map((l, i) => (
+        <div key={from + i} className={`line${from + i === at ? " now" : ""}`}>{from + i === at && !b.linesOnly ? <Words text={l.text} w={l.w} e={l.e} pos={pos} /> : l.text || "♪"}</div>
+      ))}
+      {!b.anchor.playing && <div className="note">Paused</div>}
+    </div>
   );
+}
+
+/** The current line's words, the one being sung (estimated) marked, none once the line's sung (e); plain text if the times don't match the words. */
+function Words({ text, w, e, pos }: { text: string; w?: number[]; e?: number; pos: number }) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (!words.length) return <>♪</>;
+  if (!w || w.length !== words.length) return <>{text}</>;
+  let at = -1;
+  if (e === undefined || pos < e) for (let i = 0; i < w.length && w[i] <= pos; i++) at = i;
+  return (
+    <>
+      {words.map((word, i) => (
+        <Fragment key={i}>
+          {i > 0 && " "}
+          <span className={i === at ? "word now" : "word"}>{word}</span>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+/** A product card: its picture on the left and what it is on the right, stacked on a narrow screen. */
+function Product({ b }: { b: Extract<UiBlock, { type: "product" }> }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className="ui-product">
+      <div className="row">
+        <div className="pic">
+          {failed ? <span className="missing">Image unavailable</span> : <img src={`/api/ui/image/${encodeURIComponent(b.source)}`} alt={b.alt ?? b.title} loading="lazy" onError={() => setFailed(true)} />}
+        </div>
+        <div className="info">
+          <b className="title">{b.title}</b>
+          {b.subtitle && <span className="sub">{b.subtitle}</span>}
+          {b.price !== undefined && <span className="price">{b.price}</span>}
+          {b.details && b.details.length > 0 && (
+            <dl>
+              {b.details.map((d, i) => <div key={i}><dt>{d.key}</dt><dd>{d.value}</dd></div>)}
+            </dl>
+          )}
+          {b.note && <span className="note">{b.note}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const MESSAGE_LABEL = { draft: "Draft to", incoming: "From", sent: "Sent to" } as const;
+
+/** A text message exactly as written: no markdown, whitespace and newlines kept. */
+function Message({ b }: { b: Extract<UiBlock, { type: "message" }> }) {
+  const meta = [b.via, b.at].filter(Boolean).join(" · ");
+  return (
+    <div className={`ui-message ${b.direction}`}>
+      <div className="head">
+        <span className="who">{MESSAGE_LABEL[b.direction]} {b.who}</span>
+        {meta && <span className="meta">{meta}</span>}
+        {b.direction === "draft" && <span className="pill">Not sent</span>}
+      </div>
+      <p className="body">{b.text}</p>
+    </div>
+  );
+}
+
+/** The test card or one of the operator's attachments, served by HQ (the login cookie authenticates it). */
+function Image({ source, alt }: { source: string; alt?: string }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <figure className="ui-image">
+      {failed ? <span className="missing">Image unavailable</span> : <img src={`/api/ui/image/${encodeURIComponent(source)}`} alt={alt ?? ""} loading="lazy" onError={() => setFailed(true)} />}
+      {alt && <figcaption>{alt}</figcaption>}
+    </figure>
+  );
+}
+
+/** A line of Markdown inside a list item or a step: links, bold, italics, code. No raw HTML, and no remote images. */
+function inline(text: string): ReactNode {
+  return <Markdown text={text} inline />;
 }
 
 const cell = (v: unknown) => (v === null || v === undefined ? "—" : typeof v === "boolean" ? (v ? "✓" : "✗") : typeof v === "number" ? fmtNum(v) : String(v));

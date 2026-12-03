@@ -1,4 +1,8 @@
 import { memo, useEffect, useRef } from "react";
+import { UsageWipe, USAGE_CHECK_MS, USAGE_TICKS, arcAt, litTicks, orbUsage, brainUsageArcs, usageSignature, type UsageArc } from "../graph/usage-arcs";
+import { ORB_MINI_FRAME_MS, miniview } from "../graph/miniview";
+import { LITE } from "../lite";
+import { activeChannelOf, useStore } from "../store";
 
 type RGB = [number, number, number];
 type Ctx = CanvasRenderingContext2D;
@@ -27,7 +31,7 @@ type Name = (typeof NAMES)[number];
  * each frame. Only the waveform, particles, ripples and core swirl are drawn live, batched into a
  * handful of paths. A state change builds the next palette one layer per frame, then crossfades.
  */
-export const Orb2D = memo(function Orb2D({ state, size = 340 }: { state: string; size?: number }) {
+export const Orb2D = memo(function Orb2D({ state, size = 340, full }: { state: string; size?: number; full?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const live = useRef(state);
   live.current = state;
@@ -296,9 +300,61 @@ export const Orb2D = memo(function Orb2D({ state, size = 340 }: { state: string;
     let last = performance.now();
     let raf = 0;
 
+    // usage gauge: fine arcs just inside the bezel, as paths rebuilt only when the figures change
+    const USAGE_R = R * 0.888;
+    const USAGE_STEP = R * 0.0075;
+    let usage: UsageArc[] = [];
+    let usageSig = "";
+    let usageAt = -Infinity;
+    let usageBrain: import("@hq/protocol").GarthBrainKind | undefined;
+    let targetUsage: UsageArc[] = [];
+    const usageWipe = new UsageWipe();
+    const reducedUsageMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let usageMoving = false;
+    let usagePaths: Array<{ path: Path2D; alpha: number }> = [];
+    const paintUsage = (now: number) => {
+      const store = useStore.getState();
+      const brain = activeChannelOf(store)?.brain;
+      if (brain !== usageBrain || now - usageAt > USAGE_CHECK_MS) {
+        usageBrain = brain;
+        usageAt = now;
+        targetUsage = brainUsageArcs(store.state?.usage ?? [], Date.now(), brain);
+      }
+      const wipe = usageWipe.frame(brain, targetUsage, now, reducedUsageMotion.matches);
+      usageMoving = wipe.moving;
+      const next = wipe.arcs;
+      const sig = usageSignature(next) + ":" + wipe.first + ":" + wipe.end;
+      usage = wipe.moving ? [] : next; // no details for a harness being replaced
+      if (sig === usageSig) return;
+      usageSig = sig;
+      const lit = new Path2D(), litOld = new Path2D(), rest = new Path2D();
+      const slot = TAU / USAGE_TICKS;
+      for (const u of next) {
+        const r = USAGE_R + u.lane * USAGE_STEP;
+        const on = litTicks(u.used);
+        for (let i = wipe.first; i < wipe.end; i++) {
+          if (u.used === undefined && i % 4 >= 2) continue; // dashed: unknown, not zero
+          const a = -Math.PI / 2 + i * slot; // clockwise from the top
+          const p = u.used === undefined ? litOld : i < on ? (u.stale ? litOld : lit) : rest;
+          p.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+          p.arc(0, 0, r, a, a + slot * 0.45);
+        }
+      }
+      usagePaths = next.length ? [{ path: lit, alpha: 0.55 }, { path: litOld, alpha: 0.2 }, { path: rest, alpha: 0.22 }] : [];
+    };
+    const hitUsage = (clientX: number, clientY: number, slopPx: number) => {
+      if (!usage.length) return null;
+      const rect = ref.current?.getBoundingClientRect();
+      if (!rect?.width) return null;
+      const scale = rect.width / size; // the graph's zoom
+      const r = Math.hypot(clientX - rect.left - rect.width / 2, clientY - rect.top - rect.height / 2) / scale;
+      return arcAt(usage, (r - USAGE_R) / USAGE_STEP, Math.max(0.5, slopPx / scale / USAGE_STEP));
+    };
+    const unregisterHit = orbUsage.register(hitUsage);
+
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
-      if (now - last < 15) return; // cap at ~60fps on high-refresh displays
+      if (now - last < ((miniview.on || LITE) && !full ? ORB_MINI_FRAME_MS : 15)) return; // cap at ~60fps on high-refresh displays, ~20fps as a miniview
       const dt = Math.min(0.05, (now - last) / 1000) * reduce;
       last = now;
       const t = now / 1000;
@@ -367,6 +423,15 @@ export const Orb2D = memo(function Orb2D({ state, size = 340 }: { state: string;
       stamp("scan", rot.scan, 0.1 + 0.22 * jt);
       // 4 · bezel
       stamp("bezel", rot.a);
+      // usage gauge, in the current palette
+      if (usageMoving || activeChannelOf(useStore.getState())?.brain !== usageBrain || now - usageAt > USAGE_CHECK_MS) {
+        paintUsage(now);
+      }
+      ctx.lineWidth = 1;
+      for (const { path, alpha } of usagePaths) {
+        ctx.strokeStyle = rgba(c, alpha);
+        ctx.stroke(path);
+      }
       // 5 · legend ring
       ctx.globalCompositeOperation = "source-over";
       stamp("legend", rot.b);
@@ -497,11 +562,12 @@ export const Orb2D = memo(function Orb2D({ state, size = 340 }: { state: string;
     raf = requestAnimationFrame(frame);
     return () => {
       cancelAnimationFrame(raf);
+      unregisterHit();
       release(shown);
       if (prev) release(prev);
       if (pending) release(pending.out);
     };
-  }, [size]);
+  }, [size, full]);
 
   return <canvas ref={ref} className="orb" style={{ width: size, height: size }} />;
 });

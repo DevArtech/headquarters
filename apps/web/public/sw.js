@@ -1,7 +1,5 @@
-/* Headquarters service worker: phone notifications only (Web Push from HQ, apps/hq/src/push.ts).
- * It deliberately has no fetch handler and caches nothing: the UI, /api and /ws always go to the network,
- * so the dev server's hot reload and HQ's live state are never shadowed by a stale copy. */
-const VERSION = "hq-sw-2";
+/* Phone notifications and incoming shares. Ordinary pages and API requests always use the network. */
+const VERSION = "hq-sw-3";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
@@ -50,4 +48,28 @@ self.addEventListener("notificationclick", (event) => {
       await self.clients.openWindow(url);
     })(),
   );
+});
+
+
+// Receive Android shares locally first, so signing in or a server restart cannot lose the draft.
+// This cache contains drafts only; it never caches the application or API responses.
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin || url.pathname !== "/share-target" || event.request.method !== "POST") return;
+  event.respondWith((async () => {
+    try {
+      const limit = 201 * 1024 * 1024; // one shared batch: HQ's per-upload limit (apps/hq/src/attachments.ts)
+      if (Number(event.request.headers.get("content-length")) > limit) throw new Error("size");
+      const bytes = await event.request.arrayBuffer();
+      if (bytes.byteLength > limit) throw new Error("size");
+      const id = crypto.randomUUID();
+      const cache = await caches.open("hq-share-drafts-v1");
+      await cache.put(new URL("/share-drafts/" + id, self.location.origin), new Response(bytes, {
+        headers: { "content-type": event.request.headers.get("content-type") || "multipart/form-data" },
+      }));
+      return Response.redirect(new URL("/?share=" + id, self.location.origin), 303);
+    } catch {
+      return Response.redirect(new URL("/?shareError=1", self.location.origin), 303);
+    }
+  })());
 });

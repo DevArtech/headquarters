@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import type { ChannelView, HqToUi, Snapshot, TaskEvent } from "@hq/protocol";
+import { applyCanvasGeometry, applyCanvasPointer } from "./canvas-store";
+import { handleLookRequest } from "./canvas-look-page";
 import { tts } from "./tts";
 import { checkSignedIn } from "./auth";
 import { resendOutbox, startOutbox } from "./outbox";
@@ -9,6 +11,7 @@ export type Selection = { kind: "hq" } | { kind: "outpost"; id: string } | { kin
 interface UiState {
   state: Snapshot | null;
   connected: boolean;
+  offline: boolean; // down for longer than a page takes to come back: what the UI shows as disconnected
   streaming: string; // G.A.R.T.H. text currently being generated
   activity: string; // what G.A.R.T.H. is doing right now (tool call), if anything
   voiceSpeaking: boolean;
@@ -16,6 +19,9 @@ interface UiState {
   activeChannelId: string | null; // the channel the operator is looking at (remembered per browser)
   selected: Selection;
   openCloud: string | null; // the cloud of tasks opened up on the graph, if any
+  /** An event to show in a task's inspector (a line of the 3D graph's run memory): it scrolls there and marks it. */
+  inspectAt: { taskId: string; ts: number } | null;
+  inspectEvent(taskId: string, ts: number): void;
   select(s: Selection): void;
   setCloud(id: string | null): void;
   setVoice(on: boolean): void;
@@ -66,6 +72,7 @@ export function activeChannelOf(s: { state: Snapshot | null; activeChannelId: st
 export const useStore = create<UiState>((set) => ({
   state: null,
   connected: false,
+  offline: false,
   streaming: "",
   activity: "",
   voiceSpeaking: false,
@@ -73,6 +80,8 @@ export const useStore = create<UiState>((set) => ({
   activeChannelId: savedChannel(),
   selected: null,
   openCloud: null,
+  inspectAt: null,
+  inspectEvent: (taskId, ts) => set({ selected: { kind: "task", id: taskId }, inspectAt: { taskId, ts } }),
   select: (selected) => set({ selected }),
   setCloud: (openCloud) => set({ openCloud }),
   setChannel: (id) => {
@@ -121,43 +130,90 @@ async function startupChannel({ settings, garth }: Snapshot) {
   if (garth.channels.some((c) => c.id === pick)) go(pick);
 }
 
+/** Opening the app on a phone drops and remakes this socket as a matter of course: only a longer gap is news. */
+const OFFLINE_AFTER_MS = 4000;
+const RECONNECT_MS = 1500;
+let offlineTimer: ReturnType<typeof setTimeout> | undefined;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let socket: WebSocket | null = null;
+let watchingVisibility = false;
+
+const expectOffline = () => {
+  if (offlineTimer !== undefined || document.visibilityState !== "visible") return;
+  offlineTimer = setTimeout(() => useStore.setState({ offline: true }), OFFLINE_AFTER_MS);
+};
+/** The gap only counts while someone can see it: one that ran out in the background would greet them on return. */
+const restartOfflineWait = () => {
+  clearTimeout(offlineTimer);
+  offlineTimer = undefined;
+  if (useStore.getState().connected) return;
+  useStore.setState({ offline: false });
+  expectOffline();
+};
+
+/** A snapshot from HQ becomes the page's state. */
+function applySnapshot(state: Snapshot) {
+  applyStartup(state);
+  applyCanvasPointer(state.canvas);
+  useStore.setState((s) => {
+    const prev = activeChannelOf(s);
+    const next = activeChannelOf({ state, activeChannelId: s.activeChannelId });
+    const pt = prev?.transcript ?? [];
+    const nt = next?.transcript ?? [];
+    // a completed G.A.R.T.H. message landed in the active channel: the stream it came from is done
+    const committed = prev?.id === next?.id && nt.length > 0 && pt.at(-1)?.id !== nt.at(-1)?.id && nt.at(-1)!.role === "garth";
+    const idle = next?.state === "idle";
+    if (speaksHere(s.state) && !speaksHere(state)) tts.stop(); // the operator spoke from another page: it has the voice now
+    else if (committed || idle) {
+      // the reply they talked over has ended, so what comes next is the answer to what they just said
+      if (interrupted) interrupted = false;
+      else tts.flush();
+    }
+    return { state, streaming: committed || idle ? "" : s.streaming };
+  });
+}
+
 export function connect() {
+  clearTimeout(retryTimer);
+  expectOffline();
+  if (!watchingVisibility) {
+    watchingVisibility = true;
+    // back in view with the socket gone: reconnect now, not when the retry comes round
+    document.addEventListener("visibilitychange", () => {
+      restartOfflineWait();
+      if (document.visibilityState === "visible" && socket?.readyState === WebSocket.CLOSED) connect();
+    });
+  }
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/ui`);
+  // ack=1: this page confirms each snapshot once applied, and HQ sends the next (always the latest) only then (api.ts)
+  const ws = new WebSocket(`${proto}://${location.host}/ws/ui?ack=1`);
+  socket = ws;
   let opened = false;
   ws.onopen = () => {
     opened = true;
     // events missed while disconnected come from the next snapshot instead
     liveEvents.since = Date.now();
     liveEvents.ts = [];
-    useStore.setState({ connected: true });
+    clearTimeout(offlineTimer);
+    offlineTimer = undefined;
+    useStore.setState({ connected: true, offline: false });
     resendOutbox(); // HQ is back: whatever couldn't be delivered goes now
   };
   ws.onclose = () => {
     useStore.setState({ connected: false });
+    expectOffline();
     if (!opened) checkSignedIn(); // HQ may have refused the socket for want of a login
-    setTimeout(connect, 1500);
+    if (socket === ws) retryTimer = setTimeout(connect, RECONNECT_MS);
   };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data) as HqToUi;
     if (msg.type === "snapshot") {
-      applyStartup(msg.state);
-      useStore.setState((s) => {
-        const prev = activeChannelOf(s);
-        const next = activeChannelOf({ state: msg.state, activeChannelId: s.activeChannelId });
-        const pt = prev?.transcript ?? [];
-        const nt = next?.transcript ?? [];
-        // a completed G.A.R.T.H. message landed in the active channel: the stream it came from is done
-        const committed = prev?.id === next?.id && nt.length > 0 && pt.at(-1)?.id !== nt.at(-1)?.id && nt.at(-1)!.role === "garth";
-        const idle = next?.state === "idle";
-        if (speaksHere(s.state) && !speaksHere(msg.state)) tts.stop(); // the operator spoke from another page: it has the voice now
-        else if (committed || idle) {
-          // the reply they talked over has ended, so what comes next is the answer to what they just said
-          if (interrupted) interrupted = false;
-          else tts.flush();
-        }
-        return { state: msg.state, streaming: committed || idle ? "" : s.streaming };
-      });
+      try {
+        applySnapshot(msg.state);
+      } finally {
+        // even if applying it failed: without the ack HQ sends no more, and cuts the page off after a minute
+        if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ack"}');
+      }
     } else if (msg.type === "garth.delta") {
       if (msg.channelId !== activeChannelOf(useStore.getState())?.id) return; // other channels speak only in their own view
       if (speaksHere(useStore.getState().state) && !interrupted) tts.feed(msg.text);
@@ -165,6 +221,16 @@ export function connect() {
     } else if (msg.type === "garth.activity") {
       if (msg.channelId !== activeChannelOf(useStore.getState())?.id) return;
       useStore.setState({ activity: msg.text });
+    } else if (msg.type === "garth.steered") {
+      // with no words on their way there's nothing to stay quiet for: the next reply is the answer to it
+      const s = useStore.getState();
+      if (msg.channelId === activeChannelOf(s)?.id && !s.streaming) interrupted = false;
+    } else if (msg.type === "canvas") {
+      applyCanvasPointer(msg.id ? { id: msg.id, rev: msg.rev } : null, msg.cleared);
+    } else if (msg.type === "canvas.geometry") {
+      applyCanvasGeometry(msg);
+    } else if (msg.type === "canvas.look") {
+      void handleLookRequest(msg);
     } else if (msg.type === "garth.reach") {
       for (const fn of reachListeners) fn(msg.targetId);
     } else if (msg.type === "outpost.beat") {

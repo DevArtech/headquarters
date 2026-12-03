@@ -6,7 +6,9 @@ let leaving = false;
 export function toLogin() {
   if (leaving) return;
   leaving = true;
-  location.assign("/login");
+  const params = new URLSearchParams(location.search);
+  const share = params.get("share"), shared = params.get("shared");
+  location.assign("/login" + (share && /^[a-f0-9-]{36}$/.test(share) ? "?share=" + share : shared ? "?shared=" + encodeURIComponent(shared) : ""));
 }
 
 const isApi = (input: RequestInfo | URL) => {

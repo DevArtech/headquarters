@@ -1,10 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { attachmentMessage, discardShare, pastedFiles, readShare, uploadFiles, validateFiles } from "../attachments";
 import type { GarthMessage } from "@hq/protocol";
 import { activeChannelOf, CLIENT_ID, interruptSpeech, post, useStore } from "../store";
 import { discardMessage, isStale, isVisible, queueMessage, sendMessageNow, STALE_MS, useOutbox, type QueuedMessage } from "../outbox";
 import { stt, type Heard, type MicState, type Recording } from "../stt";
 import { tts } from "../tts";
+import { listenDecision, registerListenToggle } from "../listen-toggle";
 import { Markdown } from "./Markdown";
+import { reportShare } from "../page-load";
+import { slashSuggestions } from "../slash-commands";
 
 const FOLLOW_UP_TICK_MS = 200;
 const FOLLOW_UP_QUIET_MS = 500; // how long the voice must have been silent before the mic opens: not between two clips
@@ -24,10 +28,128 @@ export function Command() {
   const setVoice = useStore((s) => s.setVoice);
   const channel = useStore(activeChannelOf);
   const [text, setText] = useState("");
+  const [inputFocused, setInputFocused] = useState(false);
+  const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+  const [activeOption, setActiveOption] = useState(-1);
+  const suggestions = inputFocused && !suggestionsDismissed
+    ? slashSuggestions(text, state?.garth.brains ?? [], channel?.model)
+    : undefined;
+  const options = suggestions?.options ?? [];
+  const selectedOption = options[activeOption];
+  const editText = (value: string) => {
+    setText(value);
+    setSuggestionsDismissed(false);
+    setActiveOption(-1);
+  };
+  const [files, setFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const sendingRef = useRef(false);
+  const shareId = useRef(new URLSearchParams(location.search).get("share"));
+  useEffect(() => {
+    let cancelled = false;
+    if (new URLSearchParams(location.search).has("shareError")) setFileError("Could not receive the share. Please try again with files totalling 200 MB or less.");
+    // a shared link or text from the phone app (Android share of text): /?shared=...
+    const sharedText = new URLSearchParams(location.search).get("shared");
+    if (sharedText && !shareId.current) {
+      reportShare("shared-param", { textLength: sharedText.length });
+      const link = sharedText.match(/https?:\/\/\S+/)?.[0];
+      const prefill = `${(link || sharedText).trim()}\n\n`;
+      setText(prefill);
+      const url = new URL(location.href);
+      url.searchParams.delete("shared");
+      history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+      const place = (tries: number) => requestAnimationFrame(() => {
+        const el = input.current;
+        if (!el || el.value !== prefill) { if (tries > 0) place(tries - 1); return; }
+        fitInput();
+        el.focus();
+        el.setSelectionRange(prefill.length, prefill.length);
+        el.scrollTop = el.scrollHeight;
+        reportShare("placed", { value: el.value.length, caret: el.selectionStart, focused: document.activeElement === el,
+          height: el.clientHeight, scroll: el.scrollHeight, visible: document.visibilityState });
+      });
+      place(30);
+      setTimeout(() => fitInput(), 600);
+    }
+    if (shareId.current) reportShare("mount", { hasInput: !!input.current });
+    if (shareId.current) readShare(shareId.current).then((draft) => {
+      reportShare("read", { textLength: draft.text.length, files: draft.files.length, cancelled, hasInput: !!input.current });
+      if (cancelled) return;
+      // the link, then two new lines, with the cursor ready below it for a message
+      const prefill = draft.text ? `${draft.text}\n\n` : "";
+      setText(prefill);
+      setFiles(draft.files);
+      requestAnimationFrame(() => {
+        const el = input.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(prefill.length, prefill.length);
+        el.scrollTop = el.scrollHeight;
+      });
+    }).catch((e) => { reportShare("error", { message: String(e?.message || e).slice(0, 200) }); if (!cancelled) setFileError(e.message); });
+    return () => { cancelled = true; };
+  }, []);
+  const addFiles = (incoming: File[]) => {
+    if (sendingRef.current) return;
+    const next = [...files, ...incoming];
+    const error = validateFiles(next);
+    setFileError(error || "");
+    if (!error) setFiles(next);
+    disarmFollowUp();
+    input.current?.focus();
+  };
+  // Paste a file or a screenshot anywhere on the page to attach it, as with the + button or a drop. A paste into another text
+  // field (settings, a canvas window) is left alone, and a paste of plain text into the message box stays plain text.
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const pasted = pastedFiles(e.clipboardData);
+      if (!pasted.length) return;
+      const target = e.target as HTMLElement | null;
+      if (target && target.id !== "garth-input" && target.closest?.("input, textarea, [contenteditable='true'], [contenteditable='']")) return;
+      e.preventDefault();
+      addFilesRef.current(pasted);
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, []);
   const [panel, setPanel] = useState<null | "history" | "inbox">(null);
   const [micError, setMicError] = useState("");
-  const input = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const complete = (value: string) => {
+    editText(value);
+    requestAnimationFrame(() => {
+      const el = input.current;
+      if (el?.value === value) el.setSelectionRange(value.length, value.length);
+    });
+  };
+  useEffect(() => {
+    if (selectedOption) document.getElementById(`slash-option-${activeOption}`)?.scrollIntoView({ block: "nearest" });
+  }, [activeOption, selectedOption?.value]);
   const mic = useMic();
+  // the box grows with what's typed, up to the limit in styles.css, and shrinks back when it's sent
+  const fitInput = () => {
+    const el = input.current;
+    if (!el) return;
+    el.style.overflowY = "hidden"; // measured at "auto" height, a scrollbar would narrow the text and count a line too many
+    el.style.height = "auto";
+    const height = el.scrollHeight;
+    el.style.height = `${height}px`;
+    el.style.overflowY = "";
+    el.parentElement?.classList.toggle("tall", height > 40);
+  };
+  useLayoutEffect(fitInput, [text]);
+  // measured while the page was still hidden (an app opening from a share), the box can stay one line tall: measure again
+  useEffect(() => {
+    const again = () => fitInput();
+    window.addEventListener("resize", again);
+    document.addEventListener("visibilitychange", again);
+    return () => { window.removeEventListener("resize", again); document.removeEventListener("visibilitychange", again); };
+  }, []);
   /** The operator last spoke rather than typed: the id of the last line before their words, so only a reply to them counts. */
   const followUp = useRef<{ channelId?: string; after?: string } | null>(null);
   const followUpWait = useRef<ReturnType<typeof setInterval>>();
@@ -41,19 +163,29 @@ export function Command() {
   const decision = useMemo(() => [...(notes ?? [])].reverse().find((n) => n.decision && !n.decision.answer), [notes]);
   const unread = (notes ?? []).filter((n) => !n.read && !n.decision).length;
   const lastLine = useMemo(() => [...(transcript ?? [])].reverse().find((m) => m.role !== "user"), [transcript]);
-  // The line each channel ended on when this page first saw it: already said, so not re-captioned on load
-  // or when switching channels. Only words that arrive afterwards get a caption.
-  const seenAtLoad = useRef(new Map<string, string | null>());
-  if (channel && transcript && !seenAtLoad.current.has(channel.id)) seenAtLoad.current.set(channel.id, lastLine?.id ?? null);
-  const fresh = lastLine && channel && seenAtLoad.current.get(channel.id) !== lastLine.id ? lastLine : undefined;
+  // The latest line of each channel that has had its moment: there when this page first saw the channel, faded out,
+  // covered by the transcript, inbox or a decision, or left behind by switching channel. Only words after it get a caption.
+  const said = useRef(new Map<string, string | null>());
+  if (channel && transcript && !said.current.has(channel.id)) said.current.set(channel.id, lastLine?.id ?? null);
+  const inView = useRef<{ channelId: string; lineId?: string } | null>(null);
+  if (inView.current && inView.current.channelId !== channel?.id && inView.current.lineId) said.current.set(inView.current.channelId, inView.current.lineId);
+  inView.current = channel ? { channelId: channel.id, lineId: lastLine?.id } : null;
+  const covered = !!panel || !!decision;
+  if (covered && channel && lastLine) said.current.set(channel.id, lastLine.id);
+  const fresh = lastLine && channel && said.current.get(channel.id) !== lastLine.id ? lastLine : undefined;
   const caption = streaming || fresh?.text || "";
+  const captionGone = () => {
+    if (channel && lastLine && !streaming) said.current.set(channel.id, lastLine.id);
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName ?? "");
       if (e.key === "/" && !typing) {
         e.preventDefault();
-        input.current?.focus();
+        const el = input.current;
+        if (el && !el.value) editText("/");
+        el?.focus();
       } else if (e.key === "Escape") {
         disarmFollowUp();
         tts.stop();
@@ -79,14 +211,35 @@ export function Command() {
 
   // the channel in view; before the first snapshot (HQ restarting), the one this browser remembers
   const target = () => channel?.id ?? useStore.getState().activeChannelId ?? undefined;
-  const send = () => {
+  const send = async () => {
     const t = text.trim();
-    if (!t) return;
-    setText("");
-    setPanel(null);
-    interruptSpeech();
-    disarmFollowUp(); // typing: they aren't talking any more
-    queueMessage(t, target());
+    if ((!t && !files.length) || sendingRef.current) return;
+    const channelId = target();
+    sendingRef.current = true;
+    setSending(true);
+    setFileError("");
+    try {
+      const uploaded = await uploadFiles(files);
+      queueMessage(attachmentMessage(t, uploaded), channelId);
+      setText("");
+      setFiles([]);
+      setPanel(null);
+      interruptSpeech();
+      disarmFollowUp();
+      if (shareId.current) {
+        void discardShare(shareId.current).catch(() => {});
+        shareId.current = null;
+        const url = new URL(location.href);
+        url.searchParams.delete("share");
+        url.searchParams.delete("shareError");
+        history.replaceState(null, "", url);
+      }
+    } catch (e) {
+      setFileError((e as Error).message || "Upload failed. Please try again.");
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
   };
   // the recording goes only once its text is safely in the outbox, under the recording's id
   const sayHeard = (h: Heard | null) => {
@@ -139,6 +292,18 @@ export function Command() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastId, channel?.id, channel?.state]);
   useEffect(() => disarmFollowUp, []);
+  // the listening gesture on a Coworking Canvas (thumb + little finger tap, listen-toggle.ts) asks for what the mic button does: this talk()
+  const talkNow = useRef(talk);
+  talkNow.current = talk;
+  useEffect(
+    () =>
+      registerListenToggle(() => {
+        const r = listenDecision({ hidden: document.hidden, supported: stt.supported, available: stt.available, state: stt.state });
+        if (r === "started" || r === "stopped") talkNow.current();
+        return r;
+      }),
+    [],
+  );
   const retryRecording = (id: string) => void stt.retry(id).then(sayHeard, () => {}); // failed again: it stays listed
   const toggleInbox = () => {
     setPanel((p) => (p === "inbox" ? null : "inbox"));
@@ -146,7 +311,11 @@ export function Command() {
   };
 
   return (
-    <div className={`command ${stt.available ? "has-mic" : ""}`}>
+    <div className={`command ${stt.available ? "has-mic" : ""} ${dragging ? "file-drag" : ""}`}
+      onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={(e) => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
+      onDrop={(e) => { if (!e.dataTransfer.types.includes("Files")) return; e.preventDefault(); setDragging(false); addFiles(Array.from(e.dataTransfer.files)); }}
+    >
       {panel === "history" && <History transcript={transcript ?? []} />}
       {panel === "inbox" && (
         <div className="sheet">
@@ -180,23 +349,90 @@ export function Command() {
 
       {activity && !panel && !decision && <div className="activity">{activity}</div>}
       {caption && !panel && !decision && (
-        <Caption text={caption} live={!!streaming} talking={!!streaming || voiceSpeaking} onOpen={() => setPanel("history")} />
+        <Caption text={caption} live={!!streaming} talking={!!streaming || voiceSpeaking} onOpen={() => setPanel("history")} onGone={captionGone} />
       )}
 
       <Pending activeChannelId={channel?.id} mic={mic} micError={micError} onDismissMicError={() => setMicError("")} onRetryRecording={retryRecording} />
 
       {stt.available && <MicButton state={mic} onClick={talk} />}
+      {(files.length > 0 || fileError || dragging || sending) && <div className="attachment-draft" role="status">
+        {dragging && <span>Drop files to attach</span>}
+        {files.map((file, index) => <span className="attachment-chip" key={index}>
+          {file.name} · {Math.max(1, Math.round(file.size / 1024))} KB
+          <button disabled={sending} onClick={() => setFiles((all) => all.filter((_, i) => i !== index))} aria-label={`Remove ${file.name}`}>×</button>
+        </span>)}
+        {sending && <span>Uploading…</span>}
+        {fileError && <span className="attachment-error" role="alert">{fileError}</span>}
+      </div>}
+      {suggestions && <div className="slash-menu">
+        {suggestions.usage && <div id="slash-usage" className="slash-usage">
+          <code>{suggestions.usage}</code>
+          <span>{suggestions.hint}</span>
+        </div>}
+        {options.length > 0 && <div id="slash-options" role="listbox" aria-label="Slash command suggestions">
+          {options.map((option, index) => <div
+            key={option.value}
+            id={`slash-option-${index}`}
+            role="option"
+            aria-selected={index === activeOption}
+            className="slash-option"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => complete(option.value)}
+          >
+            <code>{option.label}{option.signature && <span> {option.signature}</span>}</code>
+            <span>{option.description}</span>
+          </div>)}
+        </div>}
+      </div>}
       <div className="bar">
+        <input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+        <button className="attach-button" disabled={sending} onClick={() => fileInput.current?.click()} title="Attach files (or paste them, up to 500 files, 2 GB)" aria-label="Attach files">+</button>
         <button className="sigil" onClick={() => setPanel((p) => (p === "history" ? null : "history"))} title="Transcript">◆</button>
-        <input
+        <textarea
           id="garth-input"
           ref={input}
+          rows={1}
           value={text}
+          disabled={sending}
           autoComplete="off"
+          aria-controls={options.length ? "slash-options" : undefined}
+          aria-activedescendant={selectedOption ? `slash-option-${activeOption}` : undefined}
+          aria-describedby={suggestions?.usage ? "slash-usage" : undefined}
           spellCheck={false}
+          title="Enter sends; Shift+Enter starts a new line"
           placeholder={mic === "listening" ? "Listening…" : mic === "transcribing" ? "Transcribing…" : "Speak to G.A.R.T.H."}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
+          onFocus={() => { setInputFocused(true); setSuggestionsDismissed(false); }}
+          onBlur={() => { setInputFocused(false); setActiveOption(-1); }}
+          onChange={(e) => editText(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter while an input method is composing only confirms the composition
+            if (e.nativeEvent.isComposing) return;
+            if (suggestions && e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setSuggestionsDismissed(true);
+              setActiveOption(-1);
+              return;
+            }
+            if (options.length && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+              e.preventDefault();
+              const next = e.key === "ArrowDown" ? activeOption + 1 : activeOption < 0 ? -1 : activeOption - 1;
+              setActiveOption((next + options.length) % options.length);
+              return;
+            }
+            const completion = selectedOption ?? options[0];
+            if (!e.shiftKey && completion && (
+              (e.key === "Tab" && completion.value !== text) ||
+              (e.key === "Enter" && (selectedOption || suggestions?.partialCommand))
+            )) {
+              e.preventDefault();
+              complete(completion.value);
+              return;
+            }
+            if (e.key !== "Enter" || e.shiftKey) return;
+            e.preventDefault();
+            send();
+          }}
         />
         <kbd>/</kbd>
         {tts.available && (
@@ -374,7 +610,7 @@ const CAPTION_FADE_MS = 600; // matches .caption.gone in styles.css
  * on the newest words unless the operator has scrolled up to read. Once G.A.R.T.H. has finished writing and
  * speaking, the caption lingers a few seconds (longer while hovered) and then fades out of the way.
  */
-function Caption({ text, live, talking, onOpen }: { text: string; live: boolean; talking: boolean; onOpen: () => void }) {
+function Caption({ text, live, talking, onOpen, onGone }: { text: string; live: boolean; talking: boolean; onOpen: () => void; onGone: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [above, setAbove] = useState(false); // text scrolled out of view above: fade the top edge
@@ -390,6 +626,10 @@ function Caption({ text, live, talking, onOpen }: { text: string; live: boolean;
     return () => (clearTimeout(fade), clearTimeout(gone));
   }, [text, talking, hover]);
   const collapsed = phase === "gone";
+  useEffect(() => {
+    if (collapsed) onGone();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapsed]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || collapsed) return;

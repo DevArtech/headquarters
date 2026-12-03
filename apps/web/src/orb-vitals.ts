@@ -28,7 +28,7 @@ export interface Vitals {
   marks: { notes: string[]; taskStates: string[]; lastMessage: string; beat: number };
 }
 
-const BRAIN: Record<GarthBrainKind, string> = { "claude-code": "CLAUDE CODE", codex: "CODEX", cursor: "CURSOR", antigravity: "ANTIGRAVITY", api: "CLAUDE API" };
+const BRAIN: Record<GarthBrainKind, string> = { "claude-code": "CLAUDE CODE", codex: "CODEX", cursor: "CURSOR", antigravity: "ANTIGRAVITY", api: "CLAUDE API", local: "LOCAL" };
 const HISTORY_MS = 8 * 60_000;
 const plural = (n: number, one: string, many = one + "S") => `${n} ${n === 1 ? one : many}`;
 

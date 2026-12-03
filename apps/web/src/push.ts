@@ -9,7 +9,7 @@ export type PushState = "unsupported" | "insecure" | "blocked" | "enabled" | "of
 
 const supported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 
-/** Register the service worker (it only shows notifications: no caching). Needs HTTPS or localhost. */
+/** Register the service worker (notifications and incoming share drafts). Needs HTTPS or localhost. */
 export function registerServiceWorker() {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
   navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("[push] service worker:", e?.message ?? e));

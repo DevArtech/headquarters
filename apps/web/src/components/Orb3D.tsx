@@ -1,6 +1,9 @@
 import { memo, useEffect, useRef } from "react";
 import * as THREE from "three";
 import type { GarthBrainKind } from "@hq/protocol";
+import { UsageWipe, USAGE_CHECK_MS, USAGE_LANES, USAGE_TICKS, arcAt, litTicks, orbUsage, brainUsageArcs, usageSignature, type UsageArc } from "../graph/usage-arcs";
+import { ORB_MINI_FRAME_MS, miniview } from "../graph/miniview";
+import { LITE } from "../lite";
 import { deriveVitals, type Vitals } from "../orb-vitals";
 import { activeChannelOf, useStore } from "../store";
 import { readVoice } from "../tts";
@@ -56,38 +59,56 @@ function hashAngle(id: string) {
 }
 
 /**
+ * A renderer the orb can draw into instead of making its own WebGL context (the 3D graph: one context on a phone).
+ * The host calls `frame` once per frame of its own, then renders `scene` (with `camera`, or its own camera to place the
+ * orb in its world). `scale`: how much bigger the host draws the scene than the orb's own units, so point sizes keep up.
+ */
+export interface OrbHost {
+  renderer: THREE.WebGLRenderer;
+  scale?: number;
+  /** The camera the host draws the orb with, for the usage gauge's hit test (its arcs open their details there too). */
+  camera?: THREE.PerspectiveCamera;
+  attach(orb: { scene: THREE.Scene; camera: THREE.PerspectiveCamera; frame(now: number): void }): () => void;
+}
+
+/**
  * G.A.R.T.H.'s core in 3D (WebGL, three.js). Every element shows something real (see ORB_KEY):
  * plasma = G.A.R.T.H. and its voice; inner polyhedra = installed brains; dotted shell = the HQ
  * machine; ring 1 = other devices; rings 2–3 = tasks on HQ and in the cloud on a 10-minute clock;
- * band = live status; radar = notifications; bar ring = voice or recent activity; particles = event
- * flow; ripples = events as they happen. All additive.
+ * usage gauge = subscriptions used; band = live status; radar = notifications; bar ring = voice or
+ * recent activity; particles = event flow; ripples = events as they happen. All additive.
  */
-export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state: string; size?: number; onFail?: () => void }) {
-  const host = useRef<HTMLDivElement>(null);
+export const Orb3D = memo(function Orb3D({ state, size = 360, onFail, host, full }: { state: string; size?: number; onFail?: () => void; host?: OrbHost; full?: boolean }) {
+  const hostEl = useRef<HTMLDivElement>(null);
   const live = useRef(state);
   live.current = state;
   const fail = useRef(onFail);
   fail.current = onFail;
 
   useEffect(() => {
-    const el = host.current!;
+    const el = hostEl.current;
     let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
-    } catch {
-      fail.current?.();
-      return;
+    if (host) renderer = host.renderer; // drawn by the host, in its context: no canvas of its own
+    else {
+      try {
+        renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+      } catch {
+        fail.current?.();
+        return;
+      }
     }
-    const px = Math.min(2, window.devicePixelRatio || 1);
-    renderer.setPixelRatio(px);
-    renderer.setSize(size, size);
-    renderer.setClearColor(0x000000, 0);
-    el.appendChild(renderer.domElement);
+    const px = host ? renderer.getPixelRatio() * (host.scale ?? 1) : Math.min(2, window.devicePixelRatio || 1);
     const onLost = (e: Event) => {
       e.preventDefault();
       fail.current?.();
     };
-    renderer.domElement.addEventListener("webglcontextlost", onLost);
+    if (!host) {
+      renderer.setPixelRatio(px);
+      renderer.setSize(size, size);
+      renderer.setClearColor(0x000000, 0);
+      el?.appendChild(renderer.domElement);
+      renderer.domElement.addEventListener("webglcontextlost", onLost);
+    }
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
@@ -197,6 +218,7 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
       cursor: new THREE.BoxGeometry(1.3, 1.3, 1.3),
       antigravity: new THREE.DodecahedronGeometry(1.06, 0),
       api: new THREE.TetrahedronGeometry(1.24, 0),
+      local: new THREE.CylinderGeometry(0.9, 0.9, 1.3, 6),
     };
     const brainMesh = new Map<GarthBrainKind, { line: THREE.LineSegments; mat: THREE.LineBasicMaterial; spin: number; axis: THREE.Vector3 }>();
     (Object.keys(brainShape) as GarthBrainKind[]).forEach((kind, i) => {
@@ -332,6 +354,86 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
       }
       c.needsUpdate = true;
     };
+
+    // ── usage gauge: a fine arc per subscription window, rewritten only when the figures change ──
+    const USAGE_R = 2.22; // between the cloud ring and the band
+    const USAGE_STEP = 0.024;
+    const usageGeo = dynamicLines(USAGE_LANES * USAGE_TICKS * 2, true);
+    const usageGauge = new THREE.LineSegments(usageGeo, tint(new THREE.LineBasicMaterial({ ...additive, vertexColors: true }), 1));
+    usageGauge.rotation.set(-0.35, -0.55, 0); // the cloud ring's tilt: one more of its scales, not a circle round the orb
+    usageGauge.frustumCulled = false;
+    root.add(usageGauge);
+    let usage: UsageArc[] = [];
+    let usageSig = "";
+    let usageAt = -Infinity;
+    let usageBrain: import("@hq/protocol").GarthBrainKind | undefined;
+    let targetUsage: UsageArc[] = [];
+    const usageWipe = new UsageWipe();
+    const reducedUsageMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let usageMoving = false;
+    const paintUsage = (now: number) => {
+      const store = useStore.getState();
+      const brain = activeChannelOf(store)?.brain;
+      if (brain !== usageBrain || now - usageAt > USAGE_CHECK_MS) {
+        usageBrain = brain;
+        usageAt = now;
+        targetUsage = brainUsageArcs(store.state?.usage ?? [], Date.now(), brain);
+      }
+      const wipe = usageWipe.frame(brain, targetUsage, now, reducedUsageMotion.matches);
+      usageMoving = wipe.moving;
+      const next = wipe.arcs;
+      const sig = usageSignature(next) + ":" + wipe.first + ":" + wipe.end;
+      usage = wipe.moving ? [] : next; // no details for a harness being replaced
+      if (sig === usageSig) return;
+      usageSig = sig;
+      const p = usageGeo.getAttribute("position") as THREE.BufferAttribute;
+      const c = usageGeo.getAttribute("color") as THREE.BufferAttribute;
+      const slot = TAU / USAGE_TICKS;
+      let vtx = 0;
+      for (const u of next) {
+        const r = USAGE_R + u.lane * USAGE_STEP;
+        const lit = litTicks(u.used);
+        for (let i = wipe.first; i < wipe.end; i++) {
+          if (u.used === undefined && i % 4 >= 2) continue; // dashed: unknown, not zero
+          const a = Math.PI / 2 - i * slot; // clockwise from the top, as the other rings run
+          // Keep an empty gauge visible too: 0% used is a valid reading.
+          const b = u.used === undefined ? 0.4 : i < lit ? (u.stale ? 0.3 : 0.65) : u.stale ? 0.1 : 0.22;
+          p.setXYZ(vtx, Math.cos(a) * r, Math.sin(a) * r, 0);
+          p.setXYZ(vtx + 1, Math.cos(a - slot * 0.45) * r, Math.sin(a - slot * 0.45) * r, 0);
+          c.setXYZ(vtx, b, b, b);
+          c.setXYZ(vtx + 1, b, b, b);
+          vtx += 2;
+        }
+      }
+      finish(usageGeo, vtx);
+    };
+    // one plane intersection, on pointer events only
+    const pointerRay = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const gaugePlane = new THREE.Plane();
+    const gaugeNormal = new THREE.Vector3();
+    const gaugeOrigin = new THREE.Vector3();
+    const gaugeHit = new THREE.Vector3();
+    const hitUsage = (clientX: number, clientY: number, slopPx: number) => {
+      if (!usage.length) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (!rect.height) return null;
+      pointerNdc.set(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
+      const eye = host?.camera ?? camera; // hosted: the host's camera, through the host's canvas
+      pointerRay.setFromCamera(pointerNdc, eye);
+      usageGauge.updateWorldMatrix(true, false);
+      gaugeNormal.set(0, 0, 1).transformDirection(usageGauge.matrixWorld);
+      gaugeOrigin.setFromMatrixPosition(usageGauge.matrixWorld);
+      gaugePlane.setFromNormalAndCoplanarPoint(gaugeNormal, gaugeOrigin);
+      if (!pointerRay.ray.intersectPlane(gaugePlane, gaugeHit)) return null;
+      usageGauge.worldToLocal(gaugeHit);
+      // the camera's view at the gauge, in the orb's own units: fixed for its own camera; hosted, it follows the zoom
+      const unitsPerPx = host
+        ? (2 * Math.tan(((eye.fov * Math.PI) / 180) / 2) * eye.position.distanceTo(gaugeOrigin)) / rect.height / (host.scale ?? 1)
+        : (2 * 2.73) / rect.height;
+      return arcAt(usage, (Math.hypot(gaugeHit.x, gaugeHit.y) - USAGE_R) / USAGE_STEP, Math.max(0.5, (slopPx * unitsPerPx) / USAGE_STEP));
+    };
+    const unregisterHit = orbUsage.register(hitUsage); // hosted, it reads the host's canvas and camera (see eye, below)
 
     // ── band: live status line wrapped round a cylinder ──
     const bandCanvas = document.createElement("canvas");
@@ -536,9 +638,10 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
     let raf = 0;
     let lastSyllable = 0;
 
+
     const frame = (now: number) => {
-      raf = requestAnimationFrame(frame);
-      if (now - last < 15) return; // ~60fps cap on high-refresh displays
+      if (!host) raf = requestAnimationFrame(frame); // a host calls this from its own frame loop
+      if (now - last < ((miniview.on || LITE) && !full ? ORB_MINI_FRAME_MS : 15)) return; // ~60fps cap on high-refresh displays, ~20fps as a miniview
       const dt = Math.min(0.05, (now - last) / 1000) * reduce;
       last = now;
       const t = now / 1000;
@@ -546,6 +649,9 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
       if (now - vitalsAt > 250) {
         vitalsAt = now;
         readVitals(t);
+      }
+      if (usageMoving || activeChannelOf(useStore.getState())?.brain !== usageBrain || now - usageAt > USAGE_CHECK_MS) {
+        paintUsage(now);
       }
       const V = vitals;
       const m = MODES[live.current] ?? MODES.idle;
@@ -714,18 +820,22 @@ export const Orb3D = memo(function Orb3D({ state, size = 360, onFail }: { state:
         r.m.opacity = r.strength * (1 - q) * (1 - q);
       }
 
-      renderer.render(scene, camera);
+      if (!host) renderer.render(scene, camera);
     };
-    raf = requestAnimationFrame(frame);
+    const detach = host ? host.attach({ scene, camera, frame }) : undefined;
+    if (!host) raf = requestAnimationFrame(frame);
 
     return () => {
       cancelAnimationFrame(raf);
-      renderer.domElement.removeEventListener("webglcontextlost", onLost);
+      detach?.();
+      unregisterHit();
       for (const x of trash) x.dispose();
+      if (host) return; // the host's renderer is the host's to dispose
+      renderer.domElement.removeEventListener("webglcontextlost", onLost);
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [size]);
+  }, [size, host, full]);
 
-  return <div ref={host} className="orb" style={{ width: size, height: size }} />;
+  return host ? null : <div ref={hostEl} className="orb" style={{ width: size, height: size }} />;
 });
