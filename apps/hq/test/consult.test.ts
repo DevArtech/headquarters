@@ -202,9 +202,12 @@ test("model aliases map per harness; a plain id passes through; none leaves the 
   assert.equal(resolveModel("codex", "gpt-sol"), "gpt-6.1-sol");
   assert.equal(resolveModel("codex", "GPT-SOL"), "gpt-6.1-sol");
   assert.equal(resolveModel("cursor", "grok"), "grok-4.6");
-  assert.equal(resolveModel("cursor", "gemini-neon"), "gemini-4-neon");
+  assert.throws(() => resolveModel("cursor", "gemini-neon"), /only for Grok/);
+  assert.throws(() => resolveModel("cursor", "gemini-4-neon"), /only for Grok/);
+  assert.equal(resolveModel("cursor", undefined), "grok-4.6");
   assert.equal(resolveModel("antigravity", "gemini-neon"), "gemini-4-neon");
-  assert.equal(resolveModel("cursor", "gpt-5.4-nano"), "gpt-5.4-nano");
+  assert.throws(() => resolveModel("cursor", "gpt-5.4-nano"), /only for Grok/);
+  assert.equal(resolveModel("cursor", "grok-4.6"), "grok-4.6");
   assert.equal(resolveModel("codex", undefined), undefined);
   assert.equal(resolveModel("codex", " "), undefined);
   assert.throws(() => resolveModel("codex", "a b"), /plain model id/);

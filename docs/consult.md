@@ -17,8 +17,8 @@ G.A.R.T.H. and never notifies the operator. The log shows it (`[consult] …`).
 | `cursor` | a local Cursor agent (`bin/consult-cursor.mjs`) | the SDK's sandbox on, no MCP servers, no user or project settings |
 | `antigravity` | an ACP session, no MCP servers | permission requests granted only for read/search/fetch/think, refused for edit/execute/other |
 
-Antigravity is not installed on this machine today, so it answers 503 here. Gemini 4 Neon is also on Cursor, so
-`consult.sh cursor "…" gemini-neon` works now.
+Antigravity is not installed on this machine today, so it answers 503 here. Cursor is used ONLY for Grok (the operator's rule of 2026-12-02: other Cursor models use premium serving), so HQ refuses any other Cursor
+model; Gemini goes through Antigravity and GPT through codex.
 
 ## Endpoint
 
@@ -31,8 +31,8 @@ answer as plain text (200 done, 202 running, 502 failed with the error), for scr
 Errors: 400 bad input (harness, missing question, model not a plain id), 401 token, 404 unknown id (HQ keeps results 6 hours, and
 forgets them at a restart), 413 too big, 429 limits (with `Retry-After`), 503 harness not available on hq-local (the reason is in the message).
 
-Models: `model` is an id or an alias. `codex`: `gpt-sol` → `gpt-6.1-sol`. `cursor`: `grok` → `grok-4.6`, `gemini-neon` → `gemini-4-neon`,
-`gpt-sol` → `gpt-5.6-sol`. `antigravity`: `gemini-neon` → `gemini-4-neon` (a guess: the agent wasn't installed to check its ids). Without a model the harness's default runs.
+Models: `model` is an id or an alias. `codex`: `gpt-sol` → `gpt-6.1-sol`. `cursor`: only `grok` → `grok-4.6` (the default; any other model is refused),
+`antigravity`: `gemini-neon` → `gemini-4-neon` (a guess: the agent wasn't installed to check its ids). Without a model the harness's default runs.
 
 ## Security model
 

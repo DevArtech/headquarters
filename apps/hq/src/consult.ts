@@ -38,16 +38,20 @@ const HOUR = 3600_000;
 /** Friendly names the caller may use for `model`, per harness. Anything else plain is passed through as an id. */
 export const MODEL_ALIASES: Record<ConsultHarness, Record<string, string>> = {
   codex: { "gpt-sol": "gpt-6.1-sol", "gpt-sol-6.1": "gpt-6.1-sol", sol: "gpt-6.1-sol" },
-  cursor: { grok: "grok-4.6", "gemini-neon": "gemini-4-neon", "gpt-sol": "gpt-5.6-sol" },
+  cursor: { grok: "grok-4.6" },
   antigravity: { "gemini-neon": "gemini-4-neon" },
 };
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/;
 
+/** The operator's rule (2026-12-02): Cursor is used ONLY for Grok, because other Cursor models burn its premium serving. */
+export const CURSOR_ONLY_GROK = /^grok[-\w.]*$/i;
+
 export function resolveModel(harness: ConsultHarness, model: string | undefined): string | undefined {
   const m = model?.trim();
-  if (!m) return undefined;
+  if (!m) return harness === "cursor" ? MODEL_ALIASES.cursor.grok : undefined;
   const id = MODEL_ALIASES[harness][m.toLowerCase()] ?? m;
   if (!MODEL_ID.test(id)) throw new ConsultError(400, "model is not a plain model id or a known alias");
+  if (harness === "cursor" && !CURSOR_ONLY_GROK.test(id)) throw new ConsultError(400, "Cursor is only for Grok (the operator's rule: other Cursor models use premium serving); use antigravity for Gemini and codex for GPT");
   return id;
 }
 
